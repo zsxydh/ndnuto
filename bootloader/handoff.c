@@ -1,0 +1,220 @@
+/* ============================================================
+ * GRND Bootloader: Handoff
+ *   收集信息 → ExitBootServices → 临时 4 级页表 → jmp kmain
+ * 成功后此函数永不返回。
+ * ============================================================ */
+#include "bootloader_internal.h"
+
+/* ---------- BootServices 函数指针类型 ---------- */
+typedef u64 (__attribute__((ms_abi)) *exit_bs_fn)(u64, u64);
+typedef u64 (__attribute__((ms_abi)) *get_memmap_fn)(u64*, void*, u64*, u64*, u32*);
+typedef u64 (__attribute__((ms_abi)) *get_time_fn)(void*, void*);
+typedef u64 (__attribute__((ms_abi)) *free_pool_fn)(void*);
+typedef u64 (__attribute__((ms_abi)) *allocate_pages_fn)(u32, u32, u64, void*);
+
+/* 全局指针 (boot_main.c 里定义的) */
+extern volatile u64  gop_fb_base;
+extern volatile u64  gop_fb_size;
+extern volatile u32  gop_width;
+extern volatile u32  gop_height;
+extern volatile u32  gop_pitch;
+extern volatile u32  gop_bgr_flag;
+
+/* 页表布局 (物理地址, 全在 4GB 以内, 已身份映射) */
+#define PML4_PHYS   0x070000ULL   /* PML4 page */
+#define PDPT_LO_PHYS 0x071000ULL   /* identity mapping PDPT (low) */
+#define PD0_PHYS    0x072000ULL   /* low PD 0 (covers 0..1GB) */
+#define PD1_PHYS    0x073000ULL   /* low PD 1 (covers 1..2GB) */
+#define PD2_PHYS    0x074000ULL   /* low PD 2 (2..3GB) */
+#define PD3_PHYS    0x075000ULL   /* low PD 3 (3..4GB) */
+#define PDPT_HI_PHYS 0x076000ULL  /* higher half PDPT */
+#define PD_HI_PHYS  0x077000ULL   /* higher half PD (0xFFFFFFFF80000000 ~ +1GB) */
+#define HANDOFF_PHYS 0x06F000ULL  /* handoff_t 存储地址 (4KB) */
+#define TEMP_STACK  0x080000ULL   /* 临时内核栈顶 (从 0x9F000 down) */
+
+static inline void wr_cr3(u64 v) { __asm__ volatile ("mov %0, %%cr3" : : "r"(v)); }
+
+/* 写 PTE 帮助: present(1) + writable(2) + (page_size=0x80 for PD 2MB) */
+static void pt_fill_2mb_pages(u64 *pd, u64 base_2mb_start, u32 count, u64 perm_flags) {
+    for (u32 i = 0; i < count; i++) {
+        /* base_2mb_start<<21?  不, 物理地址是 i*2MB, 低 21 位是属性 */
+        u64 phys = base_2mb_start + (u64)i * (1ULL << 21);
+        pd[i] = (phys & ~0x1FFFFFULL) | perm_flags;
+    }
+}
+
+/* ---------- 构建临时 4 级页表 ---------- */
+static void build_temp_pagetables(void) {
+    u64 *pml4   = (u64*)PML4_PHYS;
+    u64 *pdpt_lo = (u64*)PDPT_LO_PHYS;
+    u64 *pdpt_hi = (u64*)PDPT_HI_PHYS;
+    u64 *pd0 = (u64*)PD0_PHYS;
+    u64 *pd1 = (u64*)PD1_PHYS;
+    u64 *pd2 = (u64*)PD2_PHYS;
+    u64 *pd3 = (u64*)PD3_PHYS;
+    u64 *pd_hi = (u64*)PD_HI_PHYS;
+
+    /* 清 0 所有页表页 */
+    u8 *p = (u8*)PML4_PHYS;
+    for (u64 i = 0; i < 0x11000; i++) p[i] = 0;
+
+    u64 PRES = 1ULL, RW = 2ULL, PS = 0x80ULL;
+
+    /* PML4 slot 0 → PDPT_LO: 身份映射低地址 (0 ~ 512GB 范围内 4GB 就够了) */
+    pml4[0] = (u64)PDPT_LO_PHYS | PRES | RW;
+    /* PML4 slot 511 → PDPT_HI: higher half (0xFFFF........)
+     * higher half canonical:
+     *   0xFFFFFFFF80000000: level4_idx = 511, pdpt_idx = 511, pd_idx = ?
+     *   47:39 = PML4: ((0xFFFFFFFF80000000) >> 39) & 0x1FF = 0x1FF (511)
+     *   38:30 = PDPT: ((0xFFFFFFFF80000000) >> 30) & 0x1FF = 0x1FF (511)
+     *   29:21 = PD:   ((0xFFFFFFFF80000000) >> 21) & 0x1FF = 0x000 (0)
+     */
+    pml4[511] = (u64)PDPT_HI_PHYS | PRES | RW;
+
+    /* PDPT_LO[0..3] → PD0..PD3, each PD covers 1GB of 2MB pages */
+    pdpt_lo[0] = (u64)PD0_PHYS | PRES | RW;
+    pdpt_lo[1] = (u64)PD1_PHYS | PRES | RW;
+    pdpt_lo[2] = (u64)PD2_PHYS | PRES | RW;
+    pdpt_lo[3] = (u64)PD3_PHYS | PRES | RW;
+
+    /* PDx: fill 512 entries each with 2MB huge page, phys consecutive */
+    u64 flags = PRES | RW | PS;
+    pt_fill_2mb_pages(pd0, 0,       512, flags);  /*   0 .. 1GB   */
+    pt_fill_2mb_pages(pd1, 1ULL<<30, 512, flags); /* 1GB .. 2GB   */
+    pt_fill_2mb_pages(pd2, 2ULL<<30, 512, flags); /* 2GB .. 3GB   */
+    pt_fill_2mb_pages(pd3, 3ULL<<30, 512, flags); /* 3GB .. 4GB   */
+
+    /* PDPT_HI[511] → PD_HI (1GB higher half starting at 0xFFFFFFFF80000000) */
+    pdpt_hi[511] = (u64)PD_HI_PHYS | PRES | RW;
+    /* PD_HI entries 0..511 map to phys 0..0..1GB-2MB.
+     * PD index 0 starts at 0xFFFFFFFF80000000 (since base=0xFFFFFFFF80000000).
+     * Actually offset: want 0xFFFFFFFF80000000 → paddr 0
+     *                  0xFFFFFFFF80100000 → paddr 0x100000 (our kernel)
+     * We only map 2GB range so PD indices 0..1023, but PD is 512 entries = 1GB.
+     */
+    pt_fill_2mb_pages(pd_hi, 0, 512, flags);
+}
+
+/* ---------- 汇编 stub: 切换 CR3, 设置参数, jmp kmain ---------- */
+extern void handoff_asm_enter(u64 page_table_pml4_phys,
+                              u64 kernel_entry_virt,
+                              u64 handoff_phys_rva_to_virt);
+
+/* ---- 内存映射/ExitBootServices ---- */
+static int do_exit_boot_services(handoff_t *h) {
+    u64 *bs = (u64*)boot_ptr;
+    get_memmap_fn gmm  = (get_memmap_fn)bs[0x58/8];   /* GetMemoryMap */
+    exit_bs_fn    exbs = (exit_bs_fn)   bs[BS_OFFSET_EXIT_BOOT_SERVICES/8];
+
+    u64 buf_size = 0;
+    u64 map_key = 0, desc_size = 0, cur_size;
+    u32 desc_ver = 0;
+    u64 s;
+    /* 1. 先问需要多大 buffer */
+    s = gmm(&buf_size, 0, &map_key, &desc_size, &desc_ver);
+    if (buf_size == 0) return 1;
+    buf_size += desc_size * 32;  /* 多留 32 个 desc 空间 */
+    /* 放内存映射在 handoff 前面 (0x6F000 之前 64KB) */
+    void *buf = (void*)(HANDOFF_PHYS - 0x10000ULL); /* 0x5F000 */
+
+    /* 2. 循环取内存映射 (直到 buffer 够大) */
+    for (int try = 0; try < 5; try++) {
+        cur_size = buf_size;
+        s = gmm(&cur_size, buf, &map_key, &desc_size, &desc_ver);
+        if (s == 0) break;
+        buf_size += desc_size * 32;
+    }
+    if (s) return 2;
+
+    h->mem_map_addr = (u64)buf;
+    h->mem_map_size = buf_size;
+    h->mem_map_desc_size = desc_size;
+    h->mem_map_desc_ver  = desc_ver;
+
+    /* 3. ExitBootServices - 标准两次尝试法 */
+    s = exbs(image_handle, map_key);
+    if (s) {
+        cur_size = buf_size;
+        s = gmm(&cur_size, buf, &map_key, &desc_size, &desc_ver);
+        s |= exbs(image_handle, map_key);
+    }
+    return (int)s;
+}
+
+/* 给 Bootloader 菜单调用的主入口 */
+void handoff_jump_kernel(u64 kernel_entry_virt,
+                         u64 kernel_phys_start,
+                         u64 kernel_phys_end,
+                         u64 kernel_virt_start) {
+    handoff_t *h = (handoff_t*)HANDOFF_PHYS;
+    /* 清零 (Bootloader 没有 kmemset, 手动写) */
+    for (u32 i = 0; i < sizeof(handoff_t); i++) ((u8*)h)[i] = 0;
+
+    h->magic = GRND_HANDOFF_MAGIC;
+
+    /* GOP 信息 (由 boot_main.c 在 gop_fb_base 等全局变量里填好) */
+    h->fb_phys         = gop_fb_base;
+    h->fb_size         = gop_fb_size;
+    h->fb_width        = gop_width;
+    h->fb_height       = gop_height;
+    h->fb_pitch        = gop_pitch;
+    h->fb_pixel_format = gop_bgr_flag ? 1 : 0;
+
+    h->kernel_phys_start = kernel_phys_start;
+    h->kernel_phys_end   = kernel_phys_end;
+    h->kernel_virt_start = kernel_virt_start;
+    h->kernel_entry      = kernel_entry_virt;
+
+    /* RuntimeServices 指针 (SystemTable 的第 2 个 u64, 即 gSystemTable->RuntimeServices)
+     * UEFI System Table: Hdr(24 bytes) → FirmwareVendor(8) → FirmwareRevision(4) →
+     *                    ConsoleInHandle(8) → ConIn(8) → ConsoleOutHandle(8) → ConOut(8) →
+     *                    StandardErrorHandle(8) → StdErr(8) → RuntimeServices(8)
+     *                    → BootServices(8) ...
+     * Simple way: sys_ptr[8] = (u64*)sys_ptr index in qwords:
+     *   offset 0x00: hdr.Signature (qword)
+     *   offset 0x08: hdr.Revision (dword) + hdr.HeaderSize (dword) = qword
+     *   offset 0x10: hdr.CRC32 (dword) + hdr.Reserved (dword) = qword
+     *   offset 0x18: FirmwareVendor (ptr qword)
+     *   offset 0x20: FirmwareRevision (dword) → next qword boundary 0x20 itself is dword,
+     *   offset 0x20: (FirmwareRevision 4 bytes + ConsoleInHandle 8 bytes - no! let's compute)
+     *
+     * EDK2 EFI_SYSTEM_TABLE:
+     * typedef struct {
+     *   EFI_TABLE_HEADER Hdr;                 // 24 bytes
+     *   CHAR16 *FirmwareVendor;              // 8
+     *   UINT32  FirmwareRevision;            // 4 -> padding 4
+     *   EFI_HANDLE ConsoleInHandle;          // 8
+     *   EFI_SIMPLE_TEXT_INPUT_PROTOCOL *ConIn; // 8
+     *   EFI_HANDLE ConsoleOutHandle;         // 8
+     *   EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *ConOut; // 8
+     *   EFI_HANDLE StandardErrorHandle;      // 8
+     *   EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *StdErr; // 8
+     *   EFI_RUNTIME_SERVICES *RuntimeServices;   // 8   <- OFFSET = 24+8+8+8*6 = 24+8+8+48 = 88 = 0x58
+     *   EFI_BOOT_SERVICES *BootServices;     // 8
+     * } EFI_SYSTEM_TABLE;
+     * 所以 RuntimeServices 在 sys_ptr[0x58/8] = sys_ptr[11]
+     * BootServices = sys_ptr[0x60/8] = 12
+     */
+    u64 *st = (u64*)sys_ptr;
+    h->rs_addr = (st) ? st[11] : 0;
+
+    h->boot_time_ns = 0;   /* TODO: GetTime */
+
+    dprintln("[handoff] building temp page tables...");
+    build_temp_pagetables();
+
+    dprintln("[handoff] calling ExitBootServices...");
+    int rc = do_exit_boot_services(h);
+    if (rc) {
+        /* 失败了，无法退回到 BS 后打印 ConOut (已无效) ，只能死循环 */
+        for (;;) __asm__ volatile ("hlt");
+    }
+
+    /* 之后不能再调 dprint/dprintln (ConOut 已经无效) */
+
+    /* RDI = handoff_t* (高半区虚拟地址, 不是物理地址!)
+     * handoff 物理 0x6F000 → 高半区 0xFFFFFFFF80000000 + 0x6F000 */
+    u64 handoff_virt = KERNEL_VIRT_OFFSET + HANDOFF_PHYS;
+    handoff_asm_enter(PML4_PHYS, kernel_entry_virt, handoff_virt);
+    __builtin_unreachable();
+}
