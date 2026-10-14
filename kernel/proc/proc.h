@@ -91,6 +91,20 @@
 #define SYS_vscroll_pos  58 /* vscroll_pos(ctrl, value) 设当前值 (列表重建后恢复) */
 #define SYS_win_resizable 59 /* 8.17: win_resizable(win, on) 设可拉伸 (0=禁, 1=开) */
 
+/* ---- 阶段 9a (8.23): 用户与权限 (设计见 docs/USERS-PERM.md; 号段 60-69) ----
+ * 用户表内存态 (boot 种子 /etc/用户.jky, 运行时可改重启丢失; 持久化属 9b);
+ * proc_t.uid 随 spawn/exec 继承; 普通用户受可运行应用清单限制 */
+#define SYS_login        60 /* login(name, pass) -> uid(>=0) 或 -1 */
+#define SYS_setuid        61 /* setuid(name) -> 0 或 -1; 仅 uid0 可设任意, 其余只能设自己 */
+#define SYS_user_add      62 /* user_add(name, pass, allowed_csv) -> 0/-1; 仅 uid0 */
+#define SYS_user_del      63 /* user_del(name) -> 0/-1; 仅 uid0; 不可删管理员 */
+#define SYS_user_count    64 /* user_count() -> 用户数 (登录界面/用户管理列用户用) */
+#define SYS_user_item     65 /* user_item(idx, buf, len) -> 写入用户名字节数; 越界 -1 */
+#define SYS_whoami        66 /* whoami(buf, len) -> 写入当前用户名字节数 */
+#define SYS_allow_count   67 /* allow_count() -> 当前用户可运行应用条数 ("*"=全部) */
+#define SYS_allow_item    68 /* allow_item(idx, buf, len) -> 写入应用路径字节数 */
+#define SYS_shutdown      69 /* shutdown() -> 仅 uid0; cli+hlt 关机 */
+
 /* 内核 tick 计数 (wm.c 画时钟用) */
 u64 proc_tick_total(void);
 
@@ -142,5 +156,10 @@ long proc_restart_with_arg(const char *path, const char *arg);
 
 /* 阶段 6: 最近一次 exit 是否请求"回桌面" (SYS_exit code==1) */
 int  proc_exit_to_desktop(void);
+
+/* 阶段 9a (8.23): 用户表初始化 —— 解析 /etc/用户.jky 种子 (ramfs 只读,
+ * 行式 "uid:名:口令:可运行清单"; 运行时增删改在内存, 重启丢失, 9b 补持久化)。
+ * 无种子文件时保底内置管理员 (uid 0 无口令全权限)。 */
+void user_init(const char *path);
 
 #endif

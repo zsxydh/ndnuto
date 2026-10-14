@@ -71,10 +71,14 @@ int loader_read_file_inplace(const char *path, u8 **out_buf, u64 *out_size);
 
 /* handoff.c */
 /* 收集信息 -> ExitBootServices -> 临时页表 -> jmp 内核
- * 此函数永不返回 (成功时) */
+ * 此函数永不返回 (成功时)
+ * 8.23: initramfs_size > 0 表示调用方已预载 initramfs (动画播放期间的后台加载),
+ *       handoff 直接写入 handoff_t 不再重复读盘; 传 0 走原"handoff 内加载"路径 */
 void handoff_jump_kernel(u64 kernel_entry_virt,
                          u64 kernel_phys_start,
                          u64 kernel_phys_end,
-                         u64 kernel_virt_start);
+                         u64 kernel_virt_start,
+                         u64 initramfs_phys,
+                         u64 initramfs_size);
 
 #endif

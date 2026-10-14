@@ -188,11 +188,10 @@ static void render_text_layer(void) {
 
 static void gui_main(void);   /* 前向声明: 兑底 GUI 主循环 (阶段 4 窗口演示) */
 
-/* 阶段 8: 全部用户进程退出后的续点 ——
- * 桌面是常驻根进程, 这里只在“全部退出”时到达 (如桌面崩溃):
- * 一律重启桌面 (自愈); 重启失败才走兑底 gui_main */
+/* 阶段 8/9a: 全部用户进程退出后的续点 ——
+ * 9a (8.23) 起一律回登录界面 (桌面退出=注销回登录; 桌面崩溃自愈也不绕过登录) */
 static void idle_hook_stage6(void) {
-    if (proc_restart_with_arg("/apps/qithon.bin", "/apps/桌面.qbc") == 0)
+    if (proc_restart_with_arg("/apps/qithon.bin", "/apps/登录.qbc") == 0)
         return;   /* 已切入新进程: 立即返回, 汇编恢复其现场 */
     gui_main();   /* 兑底: 阶段 4 窗口演示循环 (不返回) */
 }
@@ -395,12 +394,13 @@ void kmain(handoff_t *handoff) {
         printk("[main] 阶段 8.6: 无 IDE 磁盘 (可写 FS 不可用)\n");
     }
 
-    /* ---- 阶段 8: 启动 qithon 桌面环境 (字节码 .qbc, 混淆后不可读) ----
-     * 桌面 = 常驻根进程: 无框背景窗口 + 图标; 点图标 spawn 应用并等待。
-     * qithon._start 读文件头探测 QBC magic: .qbc 装载 AST 直接执行,
-     * .jky 文本照旧走词法/语法路径 (双格式兼容)。 */
+    /* ---- 阶段 9a (8.23): 用户表初始化 (种子 /etc/用户.jky; 无则保底管理员) ---- */
+    user_init("/etc/用户.jky");
+
+    /* ---- 阶段 9a (8.23): 开机进登录界面 (登录.jky 验证后 exec 桌面) ----
+     * 老启动桌面直接 spawn 改为登录链: 登录成功 -> setuid -> 运行文件("/apps/桌面.jky") */
     int pid_q = proc_create_from_file_arg("/apps/qithon.bin",
-                                           "/apps/桌面.qbc");
+                                           "/apps/登录.qbc");
     if (pid_q > 0) {
         printk("\n=== M8: qithon desktop started (pid %d), entering ring3 ===\n",
                pid_q);

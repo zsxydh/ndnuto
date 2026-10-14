@@ -1,4 +1,4 @@
-/* ============================================================
+﻿/* ============================================================
  * GRND Kernel - 进程 / 协作式调度 / 系统调用分发  [阶段 2]
  *
  * 模型 (M2 最小可行):
@@ -42,6 +42,7 @@ u64 g_user_rsp_scratch = 0;  /* 用户 rsp 暂存 (转存用, 不跨进程) */
 typedef struct {
     int  used;
     int  pid;
+    int  uid;                        /* 9a (8.23): 进程属主 (0=管理员); spawn/exec 继承 */
     int  exited;
     char name[24];                  /* 阶段 8.10: 8->24B (UTF-8 中文进程名, 如 "任务管理器") */
     u64  pml4_phys;                 /* 进程页表物理地址 */
@@ -302,6 +303,129 @@ static void kernel_suicide(void) {
  * 阶段 8: 本体 (impl) 只在发起者上下文里跑; 抢占延迟到调用完成之后
  * (外壳 syscall_dispatch 里做) —— 原入口抢占会把 case 体切到目标进程的
  * CR3 下解引用发起者的用户指针, 单进程时代无症状, 多进程必炸。 */
+
+/* ============ 阶段 9a (8.23): 用户表 + 权限 (设计 docs/USERS-PERM.md) ============ */
+#define MAX_USERS  8
+#define MAX_ALLOW  8
+#define NAME_LEN   24
+typedef struct {
+    int  uid;
+    char name[NAME_LEN];
+    char pass[32];
+    char allowed[MAX_ALLOW][64];    /* 可运行 .jky/.qbc 路径; "*"=全部 */
+    int  allowed_n;
+} user_t;
+static user_t g_users[MAX_USERS];
+static int    g_user_count = 0;
+
+static int u_streq(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (u8)*a - (u8)*b;
+}
+static void u_scpy(char *d, const char *s, int cap) {
+    int i = 0;
+    while (i < cap - 1 && s[i]) { d[i] = s[i]; i++; }
+    d[i] = 0;
+}
+
+static user_t *user_find(const char *name) {
+    for (int i = 0; i < g_user_count; i++)
+        if (u_streq(g_users[i].name, name) == 0) return &g_users[i];
+    return 0;
+}
+
+/* 解析 "uid:名:口令:清单1,清单2" 一行 -> g_users[] */
+static void user_add_parsed(int uid, const char *name, const char *pass,
+                             const char *apps_csv) {
+    if (g_user_count >= MAX_USERS) return;
+    if (user_find(name)) return;                 /* 重名忽略 */
+    user_t *u = &g_users[g_user_count++];
+    u->uid = uid;
+    u_scpy(u->name, name, NAME_LEN);
+    u_scpy(u->pass, pass, 32);
+    u->allowed_n = 0;
+    /* 清单逗号分隔拆进 allowed[]; 空 = 无权限; "*" = 全部 */
+    const char *p = apps_csv;
+    while (*p && u->allowed_n < MAX_ALLOW) {
+        char item[64]; int n = 0;
+        while (*p && *p != ',' && n < 62) item[n++] = *p++;
+        item[n] = 0;
+        if (*p == ',') p++;
+        if (n) u_scpy(u->allowed[u->allowed_n++], item, 64);
+        else break;
+    }
+    if (uid == 0 && u->allowed_n == 0)
+        u_scpy(u->allowed[0], "*", 64), u->allowed_n = 1;   /* 管理员缺省全权 */
+}
+
+/* boot 种子解析 (在内核上下文, ramfs 已挂载; impl 外可自由调) */
+void user_init(const char *path) {
+    g_user_count = 0;
+    const ramfs_entry_t *e = ramfs_lookup(path);
+    if (!e) {
+        printk("[user] WARN: '%s' 不存在, 保底内置管理员\n", path);
+        user_add_parsed(0, "管理员", "", "*");
+        return;
+    }
+    const char *p = (const char *)e->data, *end = p + e->size;
+    while (p < end) {
+        /* 取一行 (行内不允许换行转义, 简单截断) */
+        const char *le = p;
+        while (le < end && *le != '\n') le++;
+        const char *line = p;
+        int llen = (int)(le - line);
+        p = (le < end) ? le + 1 : end;
+        if (!llen || line[0] == '#') continue;
+        /* uid:名:口令:清单 */
+        char f[4][128]; int fi = 0, fpos = 0;
+        for (int i = 0; i < llen && fi < 4; i++) {
+            if (line[i] == ':') { f[fi][fpos] = 0; fi++; fpos = 0; }
+            else if (fpos < 126) f[fi][fpos++] = line[i];
+        }
+        f[fi][fpos] = 0;
+        if (fi < 3) continue;                     /* 字段不全 */
+        int uid = 0, neg = 0; const char *q = f[0];
+        if (*q == '-') { neg = 1; q++; }
+        while (*q >= '0' && *q <= '9') uid = uid * 10 + (*q++ - '0');
+        if (neg) uid = -uid;
+        user_add_parsed(uid, f[1], f[2], f[3]);
+    }
+    /* 保底: 无 uid 0 时补管理员 (无口令全权) */
+    int has0 = 0;
+    for (int i = 0; i < g_user_count; i++) if (g_users[i].uid == 0) has0 = 1;
+    if (!has0) user_add_parsed(0, "管理员", "", "*");
+    printk("[user] 用户表就绪: %d 个用户", g_user_count);
+    for (int i = 0; i < g_user_count; i++) printk(" [%s]", g_users[i].name);
+    printk("\n");
+}
+
+/* 9a: spawn/exec 权限检查。
+ * 实际路径形态: SYS_spawn/SYS_exec 的 bin = /apps/qithon.bin (运行时),
+ * 目标应用在 arg (如 "记事本.qbc") —— 检查点在 arg 而非 bin:
+ *  - uid0 全故行
+ *  - 壳链放行: 登录/桌面/锁屏 (登录流程与桌面 UI 本身不受清单限,
+ *    桌面内点图标才逐应用检查 —— 图标级控制闭环)
+ *  - 其余查可运行清单, 比较剥 .jky/.qbc 扩展 (同名两格式等价) */
+static int base_eq(const char *a, const char *b) {
+    int i = 0;
+    while (a[i] && a[i] != '.' && b[i] && b[i] != '.' && a[i] == b[i]) i++;
+    return (a[i] == 0 || a[i] == '.') && (b[i] == 0 || b[i] == '.');
+}
+static int perm_check_spawn(int uid, const char *bin, const char *arg) {
+    if (uid == 0) return 1;
+    const char *t = (arg && arg[0]) ? arg : bin;
+    if (u_streq(t, "/apps/qithon.bin") == 0) return 1;   /* 运行时本身 */
+    if (base_eq(t, "/apps/登录.jky") || base_eq(t, "/apps/桌面.jky") ||
+        base_eq(t, "/apps/锁屏.jky")) return 1;            /* 壳链放行 */
+    for (int i = 0; i < g_user_count; i++) {
+        if (g_users[i].uid != uid) continue;
+        for (int j = 0; j < g_users[i].allowed_n; j++)
+            if (g_users[i].allowed[j][0] == '*' ||
+                base_eq(g_users[i].allowed[j], t)) return 1;
+    }
+    return 0;
+}
+
 static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
     /* 现场位置写回进程结构体 (汇编只存了全局; 切换时 switch_to 从这里读) */
     if (g_cur) g_cur->ksp_saved = g_cur_ksp_saved;
@@ -354,6 +478,24 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
         }
         kpath[pi] = 0;
         if (pi == 0) return -1;
+        /* 9a (8.23): 普通用户 exec 受可运行清单限制 (运行文件 同链;
+         *    检查 arg 目标应用, qithon.bin 运行时本身放行) */
+        {
+            const char *uarg2 = (const char *)a2;
+            static char karg2[USER_ARG_MAX + 1];
+            int ai2 = 0;
+            if (uarg2 && (u64)uarg2 >= USER_CODE_BASE && (u64)uarg2 < USER_CODE_END) {
+                while (ai2 < USER_ARG_MAX && (u64)(uarg2 + ai2) < USER_CODE_END && uarg2[ai2]) {
+                    karg2[ai2] = uarg2[ai2]; ai2++;
+                }
+            }
+            karg2[ai2] = 0;
+            if (!perm_check_spawn(g_cur->uid, kpath, ai2 ? karg2 : 0)) {
+                printk("[perm] deny exec uid=%d target=%s\n", g_cur->uid,
+                       ai2 ? karg2 : kpath);
+                return -1;
+            }
+        }
         const char *uarg = (const char *)a2;
         int ai = 0;
         if (uarg && (u64)uarg >= USER_CODE_BASE && (u64)uarg < USER_CODE_END) {
@@ -564,7 +706,24 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
         }
         kpath[pi] = 0;
         if (pi == 0) return 0;
+        /* 9a (8.23): 普通用户 spawn 受可运行清单限制 (桌面点未授权图标被拒);
+         *    先拷 arg 再检查 —— 目标应用在 arg, bin 是 qithon 运行时 */
         const char *uarg = (const char *)a2;
+        {
+            int ai2 = 0;
+            static char karg2[USER_ARG_MAX + 1];
+            if (uarg && (u64)uarg >= USER_CODE_BASE && (u64)uarg < USER_CODE_END) {
+                while (ai2 < USER_ARG_MAX && (u64)(uarg + ai2) < USER_CODE_END && uarg[ai2]) {
+                    karg2[ai2] = uarg[ai2]; ai2++;
+                }
+            }
+            karg2[ai2] = 0;
+            if (!perm_check_spawn(g_cur->uid, kpath, ai2 ? karg2 : 0)) {
+                printk("[perm] deny spawn uid=%d target=%s\n", g_cur->uid,
+                       ai2 ? karg2 : kpath);
+                return 0;
+            }
+        }
         int ai = 0;
         if (uarg && (u64)uarg >= USER_CODE_BASE && (u64)uarg < USER_CODE_END) {
             while (ai < USER_ARG_MAX && (u64)(uarg + ai) < USER_CODE_END && uarg[ai]) {
@@ -949,6 +1108,132 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
                g_cur ? g_cur->pid : -1);
         return 0;
     }
+
+    /* ============ 阶段 9a (8.23): 用户与权限 (docs/USERS-PERM.md) ============ */
+    case SYS_login: {
+        /* login(name, pass) -> uid 或 -1 */
+        static char kname[64], kpass[64];
+        if (copy_user_str(kname,  sizeof(kname),  (const char *)a1) < 0) return -1;
+        if (copy_user_str(kpass,  sizeof(kpass),  (const char *)a2) < 0) return -1;
+        user_t *u = user_find(kname);
+        if (!u || u_streq(u->pass, kpass) != 0) return -1;
+        return u->uid;
+    }
+
+    case SYS_setuid: {
+        /* setuid(name): uid0 可设任意; 其余只能设自己 (防提权) */
+        static char kname[64];
+        if (copy_user_str(kname, sizeof(kname), (const char *)a1) < 0) return -1;
+        user_t *u = user_find(kname);
+        if (!u) return -1;
+        if (g_cur->uid != 0 && g_cur->uid != u->uid) return -1;
+        g_cur->uid = u->uid;
+        printk("[user] setuid: pid %d -> '%s' (uid %d)\n",
+               g_cur->pid, u->name, u->uid);
+        return 0;
+    }
+
+    case SYS_user_add: {
+        /* user_add(name, pass, allowed_csv): 仅 uid0 */
+        if (g_cur->uid != 0) { printk("[perm] deny user_add uid=%d\n", g_cur->uid); return -1; }
+        static char kname[64], kpass[64], kapps[256];
+        if (copy_user_str(kname, sizeof(kname), (const char *)a1) < 0) return -1;
+        if (copy_user_str(kpass, sizeof(kpass), (const char *)a2) < 0) return -1;
+        if (copy_user_str(kapps, sizeof(kapps), (const char *)a3) < 0) kapps[0] = 0;
+        if (user_find(kname)) return -1;                  /* 重名 */
+        int max_uid = 0;
+        for (int i = 0; i < g_user_count; i++)
+            if (g_users[i].uid > max_uid) max_uid = g_users[i].uid;
+        int n0 = g_user_count;
+        user_add_parsed(max_uid + 1, kname, kpass, kapps);
+        if (g_user_count == n0) return -1;               /* 表满 */
+        printk("[user] add '%s' (uid %d, 清单 %s)\n", kname, max_uid + 1,
+               kapps[0] ? kapps : "(空)");
+        return 0;
+    }
+
+    case SYS_user_del: {
+        /* user_del(name): 仅 uid0; 不可删管理员 */
+        if (g_cur->uid != 0) { printk("[perm] deny user_del uid=%d\n", g_cur->uid); return -1; }
+        static char kname[64];
+        if (copy_user_str(kname, sizeof(kname), (const char *)a1) < 0) return -1;
+        user_t *u = user_find(kname);
+        if (!u || u->uid == 0) return -1;
+        int idx = (int)(u - g_users);
+        for (int i = idx; i < g_user_count - 1; i++) g_users[i] = g_users[i + 1];
+        g_user_count--;
+        printk("[user] del '%s'\n", kname);
+        return 0;
+    }
+
+    case SYS_user_count:
+        return g_user_count;
+
+    case SYS_user_item: {
+        /* user_item(idx, buf, len) -> 写入用户名字节数; 越界 -1 */
+        if (a1 < 0 || a1 >= g_user_count) return -1;
+        if (!user_buf_ok((const void *)a2, (u64)a3 > NAME_LEN ? NAME_LEN : (u64)a3))
+            return -1;
+        const char *nm = g_users[a1].name;
+        int n = 0;
+        while (nm[n] && n < (int)a3 && n < NAME_LEN) { ((char *)a2)[n] = nm[n]; n++; }
+        if (n < (int)a3) ((char *)a2)[n] = 0;
+        return n;
+    }
+
+    case SYS_whoami: {
+        /* whoami(buf, len) -> 当前用户名字节数 (无表时 uid0 -> "管理员") */
+        if (!user_buf_ok((const void *)a1, (u64)a2 > NAME_LEN ? NAME_LEN : (u64)a2))
+            return -1;
+        const char *nm = "管理员";
+        for (int i = 0; i < g_user_count; i++)
+            if (g_users[i].uid == (g_cur ? g_cur->uid : 0)) nm = g_users[i].name;
+        int n = 0;
+        while (nm[n] && n < (int)a2 && n < NAME_LEN) { ((char *)a1)[n] = nm[n]; n++; }
+        if (n < (int)a2) ((char *)a1)[n] = 0;
+        return n;
+    }
+
+    case SYS_allow_count: {
+        /* allow_count() -> 当前用户可运行应用条数; uid0 视为 1 条 "*" */
+        if (g_cur->uid == 0) return 1;
+        for (int i = 0; i < g_user_count; i++)
+            if (g_users[i].uid == g_cur->uid) return g_users[i].allowed_n;
+        return 0;
+    }
+
+    case SYS_allow_item: {
+        /* allow_item(idx, buf, len) -> 写入应用路径字节数 */
+        int uid = g_cur ? g_cur->uid : 0;
+        user_t *u = 0;
+        for (int i = 0; i < g_user_count; i++)
+            if (g_users[i].uid == uid) { u = &g_users[i]; break; }
+        if (uid == 0) {
+            if (a1 != 0) return -1;
+            if (!user_buf_ok((const void *)a2, (u64)a3 > 64 ? 64 : (u64)a3)) return -1;
+            const char *s = "*";
+            int n = 0;
+            while (s[n] && n < (int)a3 && n < 64) { ((char *)a2)[n] = s[n]; n++; }
+            if (n < (int)a3) ((char *)a2)[n] = 0;
+            return n;
+        }
+        if (!u || a1 < 0 || a1 >= u->allowed_n) return -1;
+        if (!user_buf_ok((const void *)a2, (u64)a3 > 64 ? 64 : (u64)a3)) return -1;
+        const char *s = u->allowed[a1];
+        int n = 0;
+        while (s[n] && n < (int)a3 && n < 64) { ((char *)a2)[n] = s[n]; n++; }
+        if (n < (int)a3) ((char *)a2)[n] = 0;
+        return n;
+    }
+
+    case SYS_shutdown: {
+        /* shutdown(): 仅 uid0; cli+hlt 关机 (v1: VM 直接停止响应) */
+        if (g_cur->uid != 0) { printk("[perm] deny shutdown uid=%d\n", g_cur->uid); return -1; }
+        printk("[user] shutdown by pid %d ('%s')\n", g_cur->pid, g_cur->name);
+        __asm__ volatile("cli");
+        for (;;) __asm__ volatile("hlt");
+        return 0;
+    }
     }
     printk("[sched] unknown syscall nr=%d from pid %d\n", (int)nr,
            g_cur ? g_cur->pid : -1);
@@ -994,6 +1279,7 @@ int proc_create(const char *name, const u8 *bin, u64 size, const char *arg) {
     kmemset(p, 0, sizeof(*p));
     p->used = 1;
     p->pid  = g_next_pid++;
+    p->uid  = g_cur ? g_cur->uid : 0;   /* 9a (8.23): uid 随父继承 (boot 首进程=0 管理员) */
     for (int i = 0; i < 23 && name[i]; i++) p->name[i] = name[i];
     p->name[23] = 0;
 

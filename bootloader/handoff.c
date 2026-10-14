@@ -182,11 +182,14 @@ static int do_exit_boot_services(handoff_t *h) {
     return (int)s;
 }
 
-/* 给 Bootloader 菜单调用的主入口 */
+/* 给 Bootloader 菜单调用的主入口
+ * 8.23: initramfs_size > 0 = 调用方已预载 (动画期间后台加载完成), 直接采用 */
 void handoff_jump_kernel(u64 kernel_entry_virt,
                          u64 kernel_phys_start,
                          u64 kernel_phys_end,
-                         u64 kernel_virt_start) {
+                         u64 kernel_virt_start,
+                         u64 initramfs_phys,
+                         u64 initramfs_size) {
     handoff_t *h = (handoff_t*)HANDOFF_PHYS;
     /* 清零 (Bootloader 没有 kmemset, 手动写) */
     for (u32 i = 0; i < sizeof(handoff_t); i++) ((u8*)h)[i] = 0;
@@ -206,20 +209,27 @@ void handoff_jump_kernel(u64 kernel_entry_virt,
     h->kernel_virt_start = kernel_virt_start;
     h->kernel_entry      = kernel_entry_virt;
 
-    /* ---- initramfs: 落位在内核镜像之后的物理地址 ---- */
-    h->initramfs_phys = (kernel_phys_end + 0xFFFULL) & ~0xFFFULL;
-    h->initramfs_size = 0;
-    {
-        u64 init_size = 0;
-        int irc = loader_load_initramfs(h->initramfs_phys,
-                                        256ULL * 1024 * 1024, /* 上限 256MB */
-                                        &init_size);
-        if (irc) {
-            dprint("[handoff] WARN: initramfs load failed, code=");
-            dprint_dec((u64)irc); dnl();
-        } else {
-            h->initramfs_size = init_size;
-            dprintln("[handoff] initramfs ready");
+    /* ---- initramfs: 落位在内核镜像之后的物理地址 ----
+     * 8.23: initramfs_size > 0 = 动画播放期间已后台预载, 直接采用 */
+    if (initramfs_size > 0) {
+        h->initramfs_phys = initramfs_phys;
+        h->initramfs_size = initramfs_size;
+        dprintln("[handoff] initramfs ready (preloaded)");
+    } else {
+        h->initramfs_phys = (kernel_phys_end + 0xFFFULL) & ~0xFFFULL;
+        h->initramfs_size = 0;
+        {
+            u64 init_size = 0;
+            int irc = loader_load_initramfs(h->initramfs_phys,
+                                            256ULL * 1024 * 1024, /* 上限 256MB */
+                                            &init_size);
+            if (irc) {
+                dprint("[handoff] WARN: initramfs load failed, code=");
+                dprint_dec((u64)irc); dnl();
+            } else {
+                h->initramfs_size = init_size;
+                dprintln("[handoff] initramfs ready");
+            }
         }
     }
 

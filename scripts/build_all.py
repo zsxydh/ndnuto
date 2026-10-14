@@ -84,6 +84,10 @@ APPS_FILES = [
     'initramfs/apps/文件管理器.jky',     # 阶段 6: 文件管理器 (宿主机自测也要用)
     'initramfs/apps/文件查看器.jky',     # 阶段 8: 文件查看器
     'initramfs/apps/桌面.jky',           # 阶段 8: 桌面环境 (宿主机自测也要用)
+    'initramfs/apps/登录.jky',            # 9a (8.23): 开机登录界面
+    'initramfs/apps/锁屏.jky',            # 9a (8.23): 锁屏
+    'initramfs/apps/用户管理.jky',         # 9a (8.23): 管理员用户管理
+    'initramfs/etc/用户.jky',             # 9a (8.23): 用户表种子
     'initramfs/apps/记事本.jky',           # 阶段 8.7: 记事本 (宿主机自测也要用)
     'initramfs/apps/演示应用.jky',           # 阶段 8.8: .jui 加载演示
     'initramfs/apps/演示界面.jui',           # 阶段 8.8: .jui 界面文件 (加密容器)
@@ -93,6 +97,9 @@ APPS_FILES = [
     'initramfs/apps/终端界面.jui',
     'initramfs/apps/设置界面.jui',
     'initramfs/apps/任务管理器界面.jui',
+    'initramfs/apps/登录界面.jui',          # 9a (8.23): 登录/锁屏/用户管理界面
+    'initramfs/apps/锁屏界面.jui',
+    'initramfs/apps/用户管理界面.jui',
     'initramfs/apps/设置.jky',               # 阶段 8.8: 设置应用
     'initramfs/apps/任务管理器.jky',           # 阶段 8.9: 任务管理器
     'initramfs/apps/终端.jky',               # 阶段 8.11: Linux 风格终端
@@ -161,6 +168,15 @@ echo "===== [宿主机自测 7 结束] ====="
 echo "===== [qithon 宿主机自测 8: 任务管理器.jky] ====="
 ./qtest_host "../initramfs/apps/任务管理器.jky"
 echo "===== [宿主机自测 8 结束] ====="
+echo "===== [qithon 宿主机自测 9 (9a): 登录.jky] ====="
+./qtest_host "../initramfs/apps/登录.jky"
+echo "===== [宿主机自测 9 结束] ====="
+echo "===== [qithon 宿主机自测 10 (9a): 锁屏.jky] ====="
+./qtest_host "../initramfs/apps/锁屏.jky"
+echo "===== [宿主机自测 10 结束] ====="
+echo "===== [qithon 宿主机自测 11 (9a): 用户管理.jky] ====="
+./qtest_host "../initramfs/apps/用户管理.jky"
+echo "===== [宿主机自测 11 结束] ====="
 echo "===== [宿主机自测 4/4 结束] ====="
 
 echo "-- 阶段 8: 编译 .jky -> .qbc (AST 字节码, 不可读)"
@@ -173,6 +189,9 @@ echo "-- 阶段 8: 编译 .jky -> .qbc (AST 字节码, 不可读)"
 ./qtest_host "../initramfs/apps/设置.jky" --compile "../initramfs/apps/设置.qbc"
 ./qtest_host "../initramfs/apps/任务管理器.jky" --compile "../initramfs/apps/任务管理器.qbc"
 ./qtest_host "../initramfs/apps/终端.jky" --compile "../initramfs/apps/终端.qbc"
+./qtest_host "../initramfs/apps/登录.jky" --compile "../initramfs/apps/登录.qbc"
+./qtest_host "../initramfs/apps/锁屏.jky" --compile "../initramfs/apps/锁屏.qbc"
+./qtest_host "../initramfs/apps/用户管理.jky" --compile "../initramfs/apps/用户管理.qbc"
 echo APPS_BUILD_DONE
 '''
 
@@ -500,7 +519,7 @@ def main():
     print(f"  qithon.bin -> build/ + initramfs/apps/ ({os.path.getsize(lbin)} B)")
 
     # 阶段 8: 下载 .qbc 字节码 (远程编译生成)
-    for qbc in ['demo.qbc', '文件管理器.qbc', '文件查看器.qbc', '桌面.qbc', '记事本.qbc', '演示应用.qbc', '设置.qbc', '任务管理器.qbc', '终端.qbc']:
+    for qbc in ['demo.qbc', '文件管理器.qbc', '文件查看器.qbc', '桌面.qbc', '记事本.qbc', '演示应用.qbc', '设置.qbc', '任务管理器.qbc', '终端.qbc', '登录.qbc', '锁屏.qbc', '用户管理.qbc']:
         rb = f'{REMOTE_DIR}/initramfs/apps/{qbc}'
         lb = os.path.join(ROOT, 'initramfs', 'apps', qbc)
         try:

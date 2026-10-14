@@ -100,7 +100,7 @@ static int boot_kernel_action(void) {
     dprint("  OK: entry="); dprint_hex(entry);
     dprint(" phys["); dprint_hex(pstart); dprint("-"); dprint_hex(pend); dprint("]"); dnl();
     dprintln("> Handoff to kernel (ExitBootServices)...");
-    handoff_jump_kernel(entry, pstart, pend, vstart);
+    handoff_jump_kernel(entry, pstart, pend, vstart, 0, 0);
     /* 不应到达 */
     return -1;
 }
@@ -1521,13 +1521,29 @@ void kmain(void) {
         goto text_mode_path;
     }
 
-    /* ==== 8.22: 开机动画 (发布版 ISO 内 \boot\anim.tar 存在则播完进内核;
-     *      开发版不打包该文件, loader 打不开即瞬间跳过) ==== */
-    anim_play(g_fb, g_w, g_h, g_pit, g_bgr);
+    /* ==== 8.23: 后台预载 —— kernel.elf + initramfs 先行读入内存,
+     *      动画播放期间一切就绪, 播完瞬间 handoff (消除动画后的串行等待) ==== */
+    dprintln("> Preloading kernel.elf + initramfs (anim plays while loading)...");
+    u64 kentry = 0, kps = 0, kpe = 0, kvs = 0;
+    int kloaded = (loader_load_kernel(&kentry, &kps, &kpe, &kvs) == 0);
+    u64 iram_phys = 0, iram_size = 0;
+    if (kloaded) {
+        iram_phys = (kpe + 0xFFFULL) & ~0xFFFULL;
+        if (loader_load_initramfs(iram_phys, 256ULL*1024*1024, &iram_size))
+            iram_size = 0;                     /* 失败留给 handoff 原路径重试 */
+    }
 
-    /* 动画结束 (或无动画) 直接进内核 —— 老启动菜单+倒计时+文字动画已删除 */
-    dprintln("Boot: loading NDNUTO kernel...");
-    boot_kernel_action();               /* 加载 + 跳转内核, 永不返回 */
+    /* ==== 8.22: 开机动画 (发布版 ISO 内 \boot\anim.tar 存在则播完进内核;
+     *      开发版不打包该文件, 此处瞬间跳过) ==== */
+    if (kloaded) {
+        anim_play(g_fb, g_w, g_h, g_pit, g_bgr);
+
+        /* 动画结束 (或无动画): kernel+initramfs 已在内存, 无缝进内核 */
+        dprintln("Boot: jumping to NDNUTO kernel (preloaded)...");
+        dprintln("> Handoff to kernel (ExitBootServices)...");
+        handoff_jump_kernel(kentry, kps, kpe, kvs, iram_phys, iram_size);
+    }
+    /* kernel 未找到: 串口已打 [loader] ERR, 走 text_mode 兜底 */
 
 text_mode_path:
     text_mode();

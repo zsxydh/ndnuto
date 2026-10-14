@@ -1,0 +1,7 @@
+win|w=420|h=470|title=NDNUTO 登录|resizable=0
+label|id=登录提示|x=20|y=12|w=380|text=1.点下方用户选中  2.输口令  3.点登录
+label|id=口令标签|x=20|y=54|text=口令:
+input|id=口令框|x=70|y=50|w=180|h=30
+button|id=登录按钮|x=270|y=48|w=110|h=32|text=登录|color=3450D8
+label|id=登录状态标签|x=20|y=94|w=380|text=请选择用户
+label|id=用户列表标签|x=20|y=124|w=380|text=用户列表:

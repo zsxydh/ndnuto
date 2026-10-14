@@ -1,0 +1,12 @@
+win|w=540|h=760|title=NDNUTO 用户管理|resizable=0
+label|id=管理提示|x=20|y=12|w=500|text=点行选中删除目标 (管理员专用):
+label|id=本人标签|x=20|y=330|w=500|text=当前用户: 
+label|id=新名标签|x=20|y=370|text=新用户名:
+input|id=新名框|x=95|y=366|w=130|h=30
+label|id=新口令标签|x=20|y=404|text=口令:
+input|id=新口令框|x=95|y=400|w=130|h=30
+label|id=清单标签|x=250|y=370|w=280|text=可运行清单 (* 或逗号分隔路径):
+input|id=清单框|x=250|y=396|w=270|h=30
+button|id=添加按钮|x=20|y=440|w=100|h=32|text=添加用户|color=3450D8
+button|id=删除按钮|x=130|y=440|w=100|h=32|text=删除选中|color=B03A2E
+label|id=管理状态标签|x=250|y=446|w=280|text=

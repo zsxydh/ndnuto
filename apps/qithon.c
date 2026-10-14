@@ -1477,6 +1477,10 @@ enum { NA_LEN, NA_TYPE, NA_TOINT, NA_TOFLOAT, NA_TOSTR, NA_TOBOOL, NA_RAND,
     NA_SELFPID,
     NA_VSCGET, NA_VSCSET,      /* 8.15: 取滚动值 / 设滚动最大 */
     NA_VSCPOS,                  /* 8.15: 设滚动位置 */
+    /* 阶段 9a (8.23): 用户与权限 (登录/锁屏/用户管理; 命名避关键字前缀) */
+    NA_LOGIN, NA_SETUID, NA_WHOAMI,
+    NA_USERCNT, NA_USERNAME, NA_USERADD, NA_USERDEL,
+    NA_ALLOWCNT, NA_ALLOWITEM, NA_SHUTDOWN,
     NAT_COUNT };
 static const char *NATS[NAT_COUNT] = {
     "长度", "类型", "转整数", "转浮点数", "转字符串", "转布尔值",
@@ -1497,6 +1501,9 @@ static const char *NATS[NAT_COUNT] = {
     "进程数", "取进程名", "取进程号", "杀进程",
     "取自身进程号",
     "取滚动值", "设滚动最大", "设滚动位置",
+    "登录", "设为用户", "用户名",
+    "取用户数", "取用户名", "添加用户", "删除用户",
+    "取可运行数", "取可运行应用", "关机",
 };
 
 /* 阶段 8.1 前置声明: 窗口级事件绑定表 (定义见 GUI 支撑区) + 点击绑定清理
@@ -1542,6 +1549,17 @@ static long q_vscroll_get(long cid);
 static long q_vscroll_set(long cid, long vmax);
 static long q_vscroll_pos(long cid, long pos);
 static long q_gui_resizable(long win, long on);   /* 8.17 */
+/* 阶段 9a (8.23): 用户与权限桥 (定义见平台层 q_win_layer 后) */
+static long q_login(const char *name, const char *pass);
+static long q_setuid(const char *name);
+static long q_whoami(char *buf, long cap);
+static long q_user_count(void);
+static long q_user_item(long idx, char *buf, long cap);
+static long q_user_add(const char *name, const char *pass, const char *apps);
+static long q_user_del(const char *name);
+static long q_allow_count(void);
+static long q_allow_item(long idx, char *buf, long cap);
+static long q_shutdown(void);
 /* 注: 规范原名『幂运算』以保留字『幂』开头, 词法无法作标识符, 故更名『求幂』 */
 
 static u64 g_rand;
@@ -1922,6 +1940,74 @@ static qval native_exec(int id, qval *argv, int argc, u32 line) {
         /* 8.15: 设滚动位置(控件号, 位置) —— 列表重建后恢复滚动位置 */
         if (argc != 2) q_fail("运行错误", "『设滚动位置』需要 2 个参数", line);
         return qint(q_vscroll_pos(ival_of(argv[0]), ival_of(argv[1])));
+    }
+
+    /* ============ 阶段 9a (8.23): 用户与权限 ============ */
+    case NA_LOGIN: {
+        /* 登录(用户名, 口令) -> uid (>=0 成功; -1 失败不改当前 uid) */
+        if (argc != 2) q_fail("运行错误", "『登录』需要 2 个参数", line);
+        char *nm = qval_to_str(argv[0]);
+        char *pw = qval_to_str(argv[1]);
+        return qint(q_login(nm, pw));
+    }
+    case NA_SETUID: {
+        /* 设为用户(用户名) —— 登录成功后把当前进程切到该 uid (uid0 起步) */
+        if (argc != 1) q_fail("运行错误", "『设为用户』需要 1 个参数", line);
+        char *nm = qval_to_str(argv[0]);
+        long r = q_setuid(nm);
+        if (r != 0) q_fail("运行错误", "设为用户失败 (无此用户或无权限)", line);
+        return qint(0);
+    }
+    case NA_WHOAMI: {
+        /* 用户名() -> 当前用户名 */
+        static char ubuf[64];
+        long n = q_whoami(ubuf, sizeof(ubuf));
+        if (n < 0) return qstr(q_sdup0(""));
+        return qstr(q_sdup0(ubuf));
+    }
+    case NA_USERCNT:
+        /* 取用户数() -> 用户总数 (登录界面/用户管理列用户) */
+        return qint(q_user_count());
+    case NA_USERNAME: {
+        /* 取用户名(序) -> 用户名 (越界空串) */
+        if (argc != 1) q_fail("运行错误", "『取用户名』需要 1 个参数", line);
+        static char ubuf[64];
+        long n = q_user_item(ival_of(argv[0]), ubuf, sizeof(ubuf));
+        if (n < 0) return qstr(q_sdup0(""));
+        return qstr(q_sdup0(ubuf));
+    }
+    case NA_USERADD: {
+        /* 添加用户(名, 口令, 可运行清单) —— 仅管理员; 清单逗号分隔或 "*" */
+        if (argc != 3) q_fail("运行错误", "『添加用户』需要 3 个参数 (名/口令/可运行清单)", line);
+        char *nm = qval_to_str(argv[0]);
+        char *pw = qval_to_str(argv[1]);
+        char *ap = qval_to_str(argv[2]);
+        long r = q_user_add(nm, pw, ap);
+        if (r != 0) q_fail("运行错误", "添加用户失败 (重名/表满/需管理员)", line);
+        return qint(0);
+    }
+    case NA_USERDEL: {
+        /* 删除用户(名) —— 仅管理员; 不可删管理员 */
+        if (argc != 1) q_fail("运行错误", "『删除用户』需要 1 个参数", line);
+        char *nm = qval_to_str(argv[0]);
+        long r = q_user_del(nm);
+        if (r != 0) q_fail("运行错误", "删除用户失败 (无此用户/管理员受保护)", line);
+        return qint(0);
+    }
+    case NA_ALLOWCNT:
+        /* 取可运行数() -> 当前用户可运行应用条数 ("*"=1 条全部) */
+        return qint(q_allow_count());
+    case NA_ALLOWITEM: {
+        /* 取可运行应用(序) -> 应用路径或 "*" (桌面按清单过滤图标用) */
+        if (argc != 1) q_fail("运行错误", "『取可运行应用』需要 1 个参数", line);
+        static char abuf[80];
+        long n = q_allow_item(ival_of(argv[0]), abuf, sizeof(abuf));
+        if (n < 0) return qstr(q_sdup0(""));
+        return qstr(q_sdup0(abuf));
+    }
+    case NA_SHUTDOWN: {
+        /* 关机() —— 仅管理员; cli+hlt */
+        return qint(q_shutdown());
     }
     }
     q_fail("运行错误", "未知的内建函数", line);
@@ -2918,6 +3004,17 @@ static void qbc_fixup_offsets_to_ptrs(void) {
 #define SYS_vscroll_set   57       /* 8.15: vscroll_set(ctrl, vmax) 设最大值 (值钒位) */
 #define SYS_vscroll_pos   58       /* 8.15: vscroll_pos(ctrl, value) 设当前值 */
 #define SYS_win_resizable 59       /* 8.17: win_resizable(win, on) 设可拉伸 (0=禁, 1=开) */
+/* 阶段 9a (8.23): 用户与权限 (号段与 kernel/proc/proc.h 同步!) */
+#define SYS_login        60       /* login(name, pass) -> uid / -1 */
+#define SYS_setuid       61       /* setuid(name); uid0 可设任意 */
+#define SYS_user_add     62       /* user_add(name, pass, allowed_csv); 仅 uid0 */
+#define SYS_user_del     63       /* user_del(name); 仅 uid0 */
+#define SYS_user_count   64       /* user_count() */
+#define SYS_user_item    65       /* user_item(idx, buf, len) */
+#define SYS_whoami       66       /* whoami(buf, len) */
+#define SYS_allow_count  67       /* allow_count() */
+#define SYS_allow_item   68       /* allow_item(idx, buf, len) */
+#define SYS_shutdown     69       /* shutdown(); 仅 uid0 */
 
 static long sys3(long nr, long a1, long a2, long a3) {
     long ret;
@@ -3061,6 +3158,34 @@ static long q_get_ctrl_text(long cid, char *buf, long cap) {
 static long q_set_fontsize(int px) { return sys3(SYS_set_fontsize, px, 0, 0); }
 static long q_get_fontsize(void) { return sys0(SYS_get_fontsize); }
 static long q_win_layer(long win, long layer) { return sys3(SYS_win_layer, win, layer, 0); }
+
+/* ---- 阶段 9a (8.23): 用户与权限 native 桥 ----
+ * 命名避关键字前缀: 登录/用户名/关机 安全; 取用户数/取用户名 以"取"开头
+ * 但 "取" 不是关键字 (只有 取入/取余), 词法完整标识符不撞 */
+static long q_login(const char *name, const char *pass) {
+    return sys3(SYS_login, (long)name, (long)pass, 0);
+}
+static long q_setuid(const char *name) {
+    return sys3(SYS_setuid, (long)name, 0, 0);
+}
+static long q_whoami(char *buf, long cap) {
+    return sys3(SYS_whoami, (long)buf, cap, 0);
+}
+static long q_user_count(void) { return sys3(SYS_user_count, 0, 0, 0); }
+static long q_user_item(long idx, char *buf, long cap) {
+    return sys3(SYS_user_item, idx, (long)buf, cap);
+}
+static long q_user_add(const char *name, const char *pass, const char *apps) {
+    return sys3(SYS_user_add, (long)name, (long)pass, (long)apps);
+}
+static long q_user_del(const char *name) {
+    return sys3(SYS_user_del, (long)name, 0, 0);
+}
+static long q_allow_count(void) { return sys3(SYS_allow_count, 0, 0, 0); }
+static long q_allow_item(long idx, char *buf, long cap) {
+    return sys3(SYS_allow_item, idx, (long)buf, cap);
+}
+static long q_shutdown(void) { return sys3(SYS_shutdown, 0, 0, 0); }
 
 /* 阶段 8.9: 任务管理器桥 */
 static long q_ps_count(void) { return sys0(SYS_ps); }
@@ -3250,6 +3375,36 @@ static long q_run_file(const char *path) {
     printf("[gui] 运行文件: %s\n", path);
     return 0;   /* 桩: 模拟 exec 成功后继续往下走 */
 }
+/* 9a (8.23): 用户与权限桩 (宿主自测无内核, 登录/锁屏脚本只验证语法链) */
+static long q_login(const char *name, const char *pass) {
+    printf("[gui] 登录: %s\n", name); (void)pass; return 0;
+}
+static long q_setuid(const char *name) {
+    printf("[gui] 设为用户: %s\n", name); return 0;
+}
+static long q_whoami(char *buf, long cap) {
+    if (cap > 0) { snprintf(buf, (size_t)cap, "管理员"); }
+    return 0;
+}
+static long q_user_count(void) { return 2; }
+static long q_user_item(long idx, char *buf, long cap) {
+    const char *s = (idx == 0) ? "管理员" : "访客";
+    if (cap > 0) snprintf(buf, (size_t)cap, "%s", s);
+    return 0;
+}
+static long q_user_add(const char *name, const char *pass, const char *apps) {
+    printf("[gui] 添加用户: %s 清单=%s\n", name, apps ? apps : "");
+    (void)pass; return 0;
+}
+static long q_user_del(const char *name) {
+    printf("[gui] 删除用户: %s\n", name); return 0;
+}
+static long q_allow_count(void) { return 1; }
+static long q_allow_item(long idx, char *buf, long cap) {
+    if (idx == 0 && cap > 0) snprintf(buf, (size_t)cap, "*");
+    return 0;
+}
+static long q_shutdown(void) { printf("[gui] 关机\n"); return 0; }
 static long q_gui_create(const char *utf8, int w, int h) {
     printf("[gui] 创建窗口 '%s' (%dx%d)\n", utf8, w, h);
     host_ctrl_seq = 0;
