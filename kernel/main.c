@@ -191,6 +191,7 @@ static void gui_main(void);   /* 前向声明: 兑底 GUI 主循环 (阶段 4 �
 /* 阶段 8/9a: 全部用户进程退出后的续点 ——
  * 9a (8.23) 起一律回登录界面 (桌面退出=注销回登录; 桌面崩溃自愈也不绕过登录) */
 static void idle_hook_stage6(void) {
+    /* 8.23d: 注销直回登录界面 (不开锁屏壁纸 —— 用户要求注销即登录) */
     if (proc_restart_with_arg("/apps/qithon.bin", "/apps/登录.qbc") == 0)
         return;   /* 已切入新进程: 立即返回, 汇编恢复其现场 */
     gui_main();   /* 兑底: 阶段 4 窗口演示循环 (不返回) */
@@ -400,7 +401,7 @@ void kmain(handoff_t *handoff) {
     /* ---- 阶段 9a (8.23): 开机进登录界面 (登录.jky 验证后 exec 桌面) ----
      * 老启动桌面直接 spawn 改为登录链: 登录成功 -> setuid -> 运行文件("/apps/桌面.jky") */
     int pid_q = proc_create_from_file_arg("/apps/qithon.bin",
-                                           "/apps/登录.qbc");
+                                           "/apps/开机锁屏.qbc");
     if (pid_q > 0) {
         printk("\n=== M8: qithon desktop started (pid %d), entering ring3 ===\n",
                pid_q);

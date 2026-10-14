@@ -114,6 +114,10 @@
 #define SYS_ctrl_get_pos  75 /* ctrl_get_pos(ctrl) -> x | y<<12 (控件几何查询) */
 #define SYS_ctrl_set_pos  76 /* ctrl_set_pos(ctrl, x, y) 移动控件 (桌面布局/图标定位) */
 #define SYS_disk_del     80 /* 9a (8.23 续): disk_del(name83) -> 0/-1 (UAC 清中转请求; 45~79 已占) */
+#define SYS_secure_mode  77 /* 8.23d: secure_mode(1/0) —— UAC/锁屏安全模式:
+                              * 全屏纯黑 + 任务栏/壁纸/浮层隐藏 + 仅属主进程窗口可操作可显示;
+                              * 属主=调用进程 (拉起它的 UAC/锁屏专属, 关闭即复原) */
+#define SYS_mouse_pos    78 /* 8.23d: mouse_pos() -> x | y<<12 (锁屏壁纸检测鼠标划动) */
 
 /* 内核 tick 计数 (wm.c 画时钟用) */
 u64 proc_tick_total(void);
@@ -171,6 +175,9 @@ int  proc_exit_to_desktop(void);
  * 行式 "uid:名:口令:可运行清单"; 运行时增删改在内存, 重启丢失, 9b 补持久化)。
  * 无种子文件时保底内置管理员 (uid 0 无口令全权限)。 */
 void user_init(const char *path);
+
+/* 8.23d: 内核 CR3 访问器 (WM 在用户 CR3 下读 initramfs 物理区用; 不切必 #PF) */
+u64 proc_kernel_cr3(void);
 
 /* 9a (8.23 续): 按 uid 查用户名 (无则 0); 桌面进程 uid (无则 -1)。
  * 供 wm 任务栏/开始菜单显示会话用户。 */

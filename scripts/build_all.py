@@ -83,7 +83,9 @@ APPS_FILES = [
     'initramfs/apps/demo.jky',           # qithon 演示脚本 (宿主机自测也要用)
     'initramfs/apps/文件管理器.jky',     # 阶段 6: 文件管理器 (宿主机自测也要用)
     'initramfs/apps/文件查看器.jky',     # 阶段 8: 文件查看器
-    'initramfs/apps/桌面.jky',           # 阶段 8: 桌面环境 (宿主机自测也要用)
+    'initramfs/apps/UAC.jky',              # 9a (8.23 续): UAC 安全界面 (提权)
+    'initramfs/apps/开机锁屏.jky',        # 8.23d: 开机锁屏壁纸 (空格/鼠标划动唤醒) -> 登录
+    'initramfs/apps/桌面.jky',           # 阶段 8 桌面 (安全模式下拉起链需要)
     'initramfs/apps/登录.jky',            # 9a (8.23): 开机登录界面
     'initramfs/apps/锁屏.jky',            # 9a (8.23): 锁屏
     'initramfs/apps/用户管理.jky',         # 9a (8.23): 管理员用户管理
@@ -182,6 +184,9 @@ echo "===== [宿主机自测 11 结束] ====="
 echo "===== [qithon 宿主机自测 12 (9a): UAC.jky] ====="
 ./qtest_host "../initramfs/apps/UAC.jky"
 echo "===== [宿主机自测 12 结束] ====="
+echo "===== [qithon 宿主机自测 13 (8.23d): 开机锁屏.jky (锁屏轮询不退出属预期, 3s 超时) ====="
+timeout 3 ./qtest_host "../initramfs/apps/开机锁屏.jky" || true
+echo "===== [宿主机自测 13 结束] ====="
 echo "===== [宿主机自测 4/4 结束] ====="
 
 echo "-- 阶段 8: 编译 .jky -> .qbc (AST 字节码, 不可读)"
@@ -198,6 +203,7 @@ echo "-- 阶段 8: 编译 .jky -> .qbc (AST 字节码, 不可读)"
 ./qtest_host "../initramfs/apps/锁屏.jky" --compile "../initramfs/apps/锁屏.qbc"
 ./qtest_host "../initramfs/apps/用户管理.jky" --compile "../initramfs/apps/用户管理.qbc"
 ./qtest_host "../initramfs/apps/UAC.jky" --compile "../initramfs/apps/UAC.qbc"
+./qtest_host "../initramfs/apps/开机锁屏.jky" --compile "../initramfs/apps/开机锁屏.qbc"
 echo APPS_BUILD_DONE
 '''
 
@@ -525,7 +531,7 @@ def main():
     print(f"  qithon.bin -> build/ + initramfs/apps/ ({os.path.getsize(lbin)} B)")
 
     # 阶段 8: 下载 .qbc 字节码 (远程编译生成)
-    for qbc in ['demo.qbc', '文件管理器.qbc', '文件查看器.qbc', '桌面.qbc', '记事本.qbc', '演示应用.qbc', '设置.qbc', '任务管理器.qbc', '终端.qbc', '登录.qbc', '锁屏.qbc', '用户管理.qbc']:
+    for qbc in ['demo.qbc', '文件管理器.qbc', '文件查看器.qbc', '桌面.qbc', '记事本.qbc', '演示应用.qbc', '设置.qbc', '任务管理器.qbc', '终端.qbc', '登录.qbc', '锁屏.qbc', '用户管理.qbc', 'UAC.qbc', '开机锁屏.qbc']:
         rb = f'{REMOTE_DIR}/initramfs/apps/{qbc}'
         lb = os.path.join(ROOT, 'initramfs', 'apps', qbc)
         try:

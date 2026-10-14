@@ -1,7 +1,7 @@
-win|w=1024|h=768|title=NDNUTO 锁屏|resizable=0
-label|id=锁屏主标签|x=382|y=370|w=260|h=40|text=系统已锁定
-label|id=锁屏用户标签|x=382|y=430|w=260|text=当前用户: 
-label|id=锁屏口令标签|x=330|y=510|text=口令:
-input|id=锁屏口令框|x=380|y=506|w=200|h=30
-button|id=解锁按钮|x=600|y=504|w=110|h=34|text=解锁|color=3450D8
-label|id=锁屏状态标签|x=352|y=560|w=320|text=
+win|w=400|h=260|title=NDNUTO 锁屏|resizable=0
+label|id=锁屏主标签|x=120|y=20|w=160|h=34|text=系统已锁定
+label|id=锁屏用户标签|x=20|y=70|w=360|text=当前用户: 
+label|id=锁屏口令标签|x=40|y=116|text=口令:
+input|id=锁屏口令框|x=90|y=112|w=180|h=30
+button|id=解锁按钮|x=280|y=110|w=100|h=32|text=解锁|color=3450D8|radius=8
+label|id=锁屏状态标签|x=20|y=170|w=360|text=

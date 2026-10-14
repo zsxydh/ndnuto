@@ -55,6 +55,12 @@ int  wm_ctrl_radius(int ctrl_id, int r);          /* 0=成功 -1=无此控件 */
 long wm_ctrl_get_pos(int ctrl_id);                 /* x | y<<12; 越界 -1 */
 int  wm_ctrl_set_pos(int ctrl_id, int x, int y);  /* 0=成功 */
 
+/* 8.23d: 安全模式 (UAC/锁屏共用): on=全屏纯黑+任务栏隐藏+仅属主窗口可操作;
+ * off=一切复原。属主=发起进程。wm_mouse_pos() -> x|y<<12 (锁屏划动检测) */
+int  wm_secure_mode(int on, int owner_pid);
+int  wm_secure_active(void);
+long wm_mouse_pos(void);
+
 typedef struct {
     int  x, y, w, h;          /* 窗口外框 (含标题栏) */
     const char *title;        /* 标题栏文字 (UTF-8) */

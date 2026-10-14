@@ -518,8 +518,14 @@ static int start_icon_color(const char *name) {
         default: return 2245734;
     }
 }
-/* 枚举 ramfs /apps/*.jkl -> g_start_list (名字 + 目标 + 色块) */
-static void startmenu_refresh(void) {
+/* 9a (8.23d): 内核 CR3 访问器 —— startmenu_refresh 要读 initramfs 物理区
+ * (.jkl 内容 data 指向 0xA70000 一带), 用户页表没有低区身份映射,
+ * 用户 CR3 下解引用 = 内核态 #PF = 整机卡死 (用户实报: 点徽标卡死)。 */
+extern u64 proc_kernel_cr3(void);   /* proc.c 导出 (syscall 上下文=用户 CR3!)
+
+/* 枚举 ramfs /apps/*.jkl -> g_start_list (名字 + 目标 + 色块)
+ * ⚠ 全程切内核 CR3 (函数返回前切回): 任何 return 路径都在退出块之后。 */
+static void startmenu_refresh_impl(void) {
     g_start_apps_n = 0;
     int total = ramfs_dir_count("apps/");
     for (int i = 0; i < total && g_start_apps_n < START_MAX_APPS; i++) {
@@ -536,7 +542,7 @@ static void startmenu_refresh(void) {
         int k = 0;
         while (fn[k] && k < 23) { a->name[k] = fn[k]; k++; }
         a->name[k] = 0;
-        /* 读 /apps/<名>.jkl 内容 = 目标路径 */
+        /* 读 /apps/<名>.jkl 内容 = 目标路径 (initramfs 物理区! 须内核 CR3) */
         char path[80];
         int p = 0;
         const char pre[] = "/apps/";
@@ -558,6 +564,19 @@ static void startmenu_refresh(void) {
         if (!m) continue;
         a->color = start_icon_color(a->name);
         g_start_apps_n++;
+    }
+}
+static void startmenu_refresh(void) {
+    /* 8.23d: 本函数在 syscall (用户 CR3) 上下文被调用 —— 读 .jkl 物理
+     * 区必须切内核 CR3, 否则 #PF 卡死 (用户实报点徽标卡死, 本轮根治) */
+    u64 saved;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(saved));
+    if (saved != proc_kernel_cr3()) {
+        __asm__ volatile("mov %0, %%cr3" :: "r"(proc_kernel_cr3()) : "memory");
+    }
+    startmenu_refresh_impl();
+    if (saved != proc_kernel_cr3()) {
+        __asm__ volatile("mov %0, %%cr3" :: "r"(saved) : "memory");
     }
 }
 static void startmenu_close(void) {
@@ -756,6 +775,27 @@ int wm_ctrl_set_pos(int ctrl_id, int x, int y) {
     return 0;
 }
 
+/* ---- 8.23d: 安全模式 (UAC/锁屏共用) ----
+ * on: 全屏纯黑, 任务栏/壁纸/图标层/浮层全部隐藏, 鼠标只允许操作
+ * 属主 pid 的窗口; 鼠标划动查询照常。off: 一切复原。
+ * 属主 = 调用进程 (拉起它的 UAC/锁屏专属 —— 关闭即复原, 别人点不动)。 */
+static int g_secure_mode = 0;
+static int g_secure_pid  = 0;
+int wm_secure_mode(int on, int owner_pid) {
+    g_secure_mode = on ? 1 : 0;
+    g_secure_pid  = on ? owner_pid : 0;
+    if (on) { sysmenu_close(); startmenu_close(); g_icon_drag = 0; }
+    wm_mark_dirty();
+    printk("[wm] 安全模式 %s (属主 pid %d)\n", on ? "开" : "关", owner_pid);
+    return 0;
+}
+int wm_secure_active(void) { return g_secure_mode; }
+int wm_secure_owner(void) { return g_secure_pid; }
+/* 8.23d: 鼠标实时位置 (锁屏壁纸划动检测; SYS_mouse_pos) */
+long wm_mouse_pos(void) {
+    return (long)g_mouse_x | ((long)g_mouse_y << 12);
+}
+
 /* 8.17: 鼠标是否在某个可拉伸窗口的右下角缩放区 (18×18)。
  * 在 wm_sys_poll 渲染管线决定光标形状用: 命中 → 双向箭头, 否则普通箭头。 */
 int wm_mouse_on_grip(void) {
@@ -773,6 +813,9 @@ int wm_mouse_on_grip(void) {
 /* 阶段 8.11: 键盘焦点属主 —— z 序最顶窗口的属主 pid (无窗口返回 -1)。
  * SYS_key_poll 用它路由键盘: 谁的窗口在最顶谁拿键 (终端/记事本并存不抢键) */
 long wm_key_focus_pid(void) {
+    /* 8.23d: 安全模式下键盘全部路由给属主 (锁屏/UAC 应用) ——
+     * 否则无窗口时 focus=-1, 键盘事件丢弃, 锁屏永远收不到键 (真锁死) */
+    if (g_secure_mode) return (long)g_secure_pid;
     for (int i = 0; i < g_zn; i++) {
         int idx = g_z[i];
         if (idx < 0 || idx >= g_win_count) continue;
@@ -1020,6 +1063,33 @@ void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
     int pressed  = (btn & 1) && !(prev_btn & 1);   /* 按下边沿 */
     int released = !(btn & 1) && (prev_btn & 1);  /* 松开边沿 */
     int rpressed = (btn & 2) && !(prev_btn & 2);  /* 阶段 8.1: 右键按下边沿 */
+
+    /* 8.23d: 安全模式 —— 只允许属主进程的窗口响应; 任何其他输入(任务栏/
+     * 壁纸/图标层/别人的窗口)全部吞掉; 鼠标划动仍被上层的取鼠标位置 记录。 */
+    if (g_secure_mode) {
+        if (pressed || rpressed) {
+            /* 落点在属主窗口内: 放行给下方逻辑; 否则整吞 */
+            int ok = 0;
+            for (int i = 0; i < g_win_count && !ok; i++) {
+                wm_window_t *win = &g_windows[i];
+                if (!win->visible || win->dead || win->minimized) continue;
+                if (win->owner_pid != g_secure_pid) continue;
+                if (hit_win(win, mx, my)) ok = 1;
+            }
+            if (!ok) return;
+        }
+        /* released 在属主窗口内才走 (否则吞) */
+        if (released) {
+            int ok = 0;
+            for (int i = 0; i < g_win_count && !ok; i++) {
+                wm_window_t *win = &g_windows[i];
+                if (!win->visible || win->dead || win->minimized) continue;
+                if (win->owner_pid != g_secure_pid) continue;
+                if (hit_win(win, mx, my)) ok = 1;
+            }
+            if (!ok) return;
+        }
+    }
 
     /* 右键: 锁存命中最顶层的窗口 + 坐标, 报 -2 (松开不处理) */
     if (rpressed) {
@@ -1562,7 +1632,7 @@ long wm_sys_poll(long pid) {
     wm_handle_mouse(mx, my, btn, prev_btn);
     prev_btn = btn;
     if (g_active && g_active->dragging) g_dirty = 1;   /* 拖动中窗口在动 */
-    startmenu_hover_check();      /* 9a: 大开始菜单悬停 ~0.8s 自动开 (每轮) */
+    if (!g_secure_mode) startmenu_hover_check();  /* 9a: 悬停自动开 (安全模式下禁) */
 
     if (moved || g_dirty) {
         /* 阶段 8.10 性能: 内容变化才全量渲染+flip; 鼠标移动只做箭头局部更新
@@ -1579,6 +1649,16 @@ long wm_sys_poll(long pid) {
             if (g_dirty) {
                 g_dirty = 0;
                 fb_set_target(fb_offscreen());
+                if (g_secure_mode) {
+                    /* 8.23d 安全模式: 纯黑整屏 + 仅属主窗口; 任务栏/浮层/其他窗口全不画 */
+                    fb_clear(0x101010);
+                    for (int i = 0; i < g_win_count; i++) {
+                        wm_window_t *w = &g_windows[i];
+                        if (!w->visible || w->dead || w->minimized) continue;
+                        if (w->owner_pid != g_secure_pid) continue;
+                        draw_window(w);
+                    }
+                } else {
                 if (!wallpaper_covers_screen())   /* 8.12: 壁纸铺满时免清屏 */
                     fb_clear(0x2B2B2B);   /* 底色 (桌面窗口未铺满时兑底) */
                 wm_render();          /* 窗口 (含桌面背景窗口, 最小化跳过) */
@@ -1586,6 +1666,7 @@ long wm_sys_poll(long pid) {
                 wm_draw_taskbar();    /* 底部任务栏 (永远置顶) */
                 wm_draw_sysmenu();    /* 8.11: 内核系统菜单 (最顶层浮窗) */
                 wm_draw_startmenu();   /* 8.15: 开始菜单 (sysmenu 之上) */
+                }
                 fb_flip();            /* 整屏拷回真实屏, 旧箭头一并覆盖 */
                 fb_set_target(0);
             } else if (!hw_cur && cmx >= 0) {
@@ -1608,6 +1689,16 @@ long wm_sys_poll(long pid) {
                 fb_restore_rect(cmx, cmy, 32, 32, cursor_bg);
             if (g_dirty) {
                 g_dirty = 0;
+                if (g_secure_mode) {
+                    /* 8.23d 安全模式: 纯黑整屏 + 仅属主窗口 (回退路径) */
+                    fb_clear(0x101010);
+                    for (int i = 0; i < g_win_count; i++) {
+                        wm_window_t *w = &g_windows[i];
+                        if (!w->visible || w->dead || w->minimized) continue;
+                        if (w->owner_pid != g_secure_pid) continue;
+                        draw_window(w);
+                    }
+                } else {
                 if (!wallpaper_covers_screen())
                     fb_clear(0x2B2B2B);
                 wm_render();
@@ -1615,6 +1706,7 @@ long wm_sys_poll(long pid) {
                 wm_draw_taskbar();
                 wm_draw_sysmenu();    /* 8.11: 内核系统菜单 */
                 wm_draw_startmenu();   /* 8.15: 开始菜单 */
+                }
             }
             if (hw_cur) {
                 virtio_gpu_cursor_update(mx, my, wm_mouse_on_grip());

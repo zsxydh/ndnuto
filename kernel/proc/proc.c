@@ -415,8 +415,18 @@ static int perm_check_spawn(int uid, const char *bin, const char *arg) {
     if (uid == 0) return 1;
     const char *t = (arg && arg[0]) ? arg : bin;
     if (u_streq(t, "/apps/qithon.bin") == 0) return 1;   /* 运行时本身 */
-    if (base_eq(t, "/apps/登录.jky") || base_eq(t, "/apps/桌面.jky") ||
-        base_eq(t, "/apps/锁屏.jky")) return 1;            /* 壳链放行 */
+    /* 8.23d 壳链放行表: 登录/桌面/锁屏/UAC 系免可运行清单检查 ——
+     * 否则普通用户点受控应用时: 主应用被拒后连 UAC/锁屏都拉不起来,
+     * 表现为"点了没反应/卡住" (用户实报)。 */
+    {
+        static const char *shells[] = {
+            "/apps/登录.jky", "/apps/桌面.jky", "/apps/锁屏.jky",
+            "/apps/开机锁屏.jky", "/apps/UAC.jky",
+            0
+        };
+        for (int s = 0; shells[s]; s++)
+            if (base_eq(t, shells[s])) return 1;
+    }
     for (int i = 0; i < g_user_count; i++) {
         if (g_users[i].uid != uid) continue;
         for (int j = 0; j < g_users[i].allowed_n; j++)
@@ -1340,6 +1350,14 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
 
     case SYS_ctrl_set_pos:
         return wm_ctrl_set_pos((int)a1, (int)a2, (int)a3);
+
+    case SYS_secure_mode:
+        /* 8.23d: secure_mode(1/0) —— 属主 = 调用进程 (UAC/锁屏专属) */
+        return wm_secure_mode((int)a1 ? 1 : 0, g_cur ? g_cur->pid : 0);
+
+    case SYS_mouse_pos:
+        /* 8.23d: 鼠标位置 x|y<<12 (锁屏壁纸划动检测) */
+        return wm_mouse_pos();
     }
     printk("[sched] unknown syscall nr=%d from pid %d\n", (int)nr,
            g_cur ? g_cur->pid : -1);
@@ -1379,6 +1397,10 @@ int proc_kill_by_name(const char *name) {
     }
     return -1;
 }
+
+/* 9a (8.23d): 内核 CR3 访问器 —— WM 在 syscall (用户 CR3) 上下文里
+ * 要读 initramfs 物理区 (大开始菜单读 .jkl), 不切必 #PF 卡死。 */
+u64 proc_kernel_cr3(void) { return g_kernel_cr3; }
 
 /* 阶段 8: syscall 外壳 —— 返回值写回发起者帧 + 延迟抢占
  * 1) impl 全程运行在发起者的 g_cur/CR3/fd 表/用户指针上下文里;
