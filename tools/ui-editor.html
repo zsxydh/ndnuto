@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>NDNUTO UI 编辑器 — .jui 可视化设计器</title>
+<style>
+  :root{ --bg:#1e1f24; --panel:#26272e; --line:#3a3b44; --txt:#e6e6ea;
+         --acc:#7c8cff; --dim:#9a9aa8; }
+  *{box-sizing:border-box; user-select:none; }
+  body{ margin:0; background:var(--bg); color:var(--txt);
+        font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;
+        display:flex; flex-direction:column; height:100vh; }
+  header{ display:flex; align-items:center; gap:12px; padding:8px 14px;
+          background:var(--panel); border-bottom:1px solid var(--line); }
+  header h1{ font-size:16px; margin:0; font-weight:600; }
+  header h1 b{ color:var(--acc); }
+  header .sp{ flex:1; }
+  button.tbtn{ background:#33343d; color:var(--txt); border:1px solid var(--line);
+      border-radius:6px; padding:6px 14px; cursor:pointer; font-size:13px; }
+  button.tbtn:hover{ background:#41424e; border-color:var(--acc); }
+  button.tbtn.primary{ background:var(--acc); border-color:var(--acc); color:#fff; }
+  main{ flex:1; display:flex; min-height:0; }
+  #tools{ width:130px; background:var(--panel); border-right:1px solid var(--line);
+          padding:10px; display:flex; flex-direction:column; gap:8px; }
+  #tools .tt{ color:var(--dim); font-size:12px; margin:4px 0 0 2px; }
+  .tool{ background:#33343d; border:1px solid var(--line); border-radius:6px;
+         padding:9px 0; text-align:center; cursor:grab; font-size:13px; }
+  .tool:hover{ border-color:var(--acc); color:#fff; }
+  #canvaswrap{ flex:1; display:flex; align-items:center; justify-content:center;
+               overflow:auto; background:#15161a; }
+  #winframe{ background:#fff; position:relative; box-shadow:0 0 0 1px #000,0 8px 40px #000a;
+             border-radius:6px 6px 0 0; }
+  #wintitlebar{ background:linear-gradient(#4a6cf0,#3450d8); color:#fff; font-size:13px;
+                padding:5px 10px; border-radius:6px 6px 0 0; white-space:nowrap; overflow:hidden;
+                cursor:move; user-select:none; }
+  .winhandle{ position:absolute; width:14px; height:14px; background:#7c8cff;
+              border:2px solid #fff; border-radius:3px; z-index:5;
+              box-shadow:0 1px 4px #0008; }
+  .uctl{ position:absolute; font-size:13px; cursor:move; }
+  .uctl.btn{ background:#3450d8; color:#fff; border-radius:5px; display:flex;
+             align-items:center; justify-content:center; white-space:nowrap; overflow:hidden; }
+  .uctl.lbl{ color:#111; white-space:nowrap; overflow:hidden; display:flex; align-items:center; }
+  .uctl.inp{ background:#fff; border:1.5px solid #888; border-radius:4px; color:#111;
+             display:flex; align-items:center; padding:0 6px; overflow:hidden; }
+  .uctl.img{ background:#e8e8f0; display:flex; align-items:center; justify-content:center;
+             color:#999; font-size:11px; overflow:hidden; }
+  .uctl.scrl{ background:#d8dce4; border:1px solid #8890a0; border-radius:3px;
+              display:flex; align-items:center; justify-content:center;
+              color:#404060; font-size:10px; overflow:hidden; }
+  /* 8.17: 选中控件的缩放手柄 —— 之前没有样式, 8×0 的透明块看不见点不着,
+   * 用户只能每次在属性面板输数字拉大小 (反馈"麻烦死"); 8×8 蓝方块 + hover 亮 */
+  .handle{ position:absolute; width:9px; height:9px; background:#fff;
+           border:1.5px solid #3060D0; border-radius:2px; z-index:10;
+           box-sizing:border-box; }
+  .handle:hover{ background:#3060D0; border-color:#fff; }
+  .uctl.sel{ outline:2px dashed var(--acc); outline-offset:2px; }
+  .uctl img, .uctl canvas{ pointer-events:none; width:100%; height:100%; object-fit:fill; }
+  #props{ width:250px; background:var(--panel); border-left:1px solid var(--line);
+          padding:10px; overflow-y:auto; }
+  #props h3{ margin:0 0 8px; font-size:13px; color:var(--acc); }
+  .prow{ display:flex; align-items:center; margin-bottom:8px; gap:6px; }
+  .prow label{ width:52px; color:var(--dim); font-size:12px; flex:none; }
+  .prow input,.prow select{ flex:1; background:#1b1c21; color:var(--txt);
+      border:1px solid var(--line); border-radius:4px; padding:4px 6px; font-size:12px;
+      user-select:text; }
+  .prow input[type=color]{ padding:1px; height:26px; width:40px; flex:none; }
+  #hint{ position:fixed; left:50%; transform:translateX(-50%); bottom:14px;
+         background:#000c; padding:6px 16px; border-radius:20px; color:#cfd0ff;
+         font-size:12px; opacity:0; transition:opacity .3s; pointer-events:none; }
+  #hint.show{ opacity:1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>NDNUTO <b>UI 编辑器</b> <span style="color:var(--dim);font-size:12px">.jui 可视化设计器</span></h1>
+  <div class="sp"></div>
+  <input type="file" id="importJpg" accept="image/jpeg,image/png" style="display:none">
+  <button class="tbtn" onclick="loadJui()">载入 .jui</button>
+  <input type="file" id="loadFile" accept=".jui" style="display:none">
+  <button class="tbtn" onclick="addImageCtl()">贴图</button>
+  <button class="tbtn primary" onclick="exportJui()">导出 .jui</button>
+</header>
+<main>
+  <div id="tools">
+    <div class="tt">添加控件</div>
+    <div class="tool" onclick="addCtl('button')">按钮</div>
+    <div class="tool" onclick="addCtl('label')">标签</div>
+    <div class="tool" onclick="addCtl('input')">输入框</div>
+    <div class="tool" onclick="addCtl('image')">图片</div>
+    <div class="tool" onclick="addCtl('scroll')">滚动条</div>
+    <div class="tt">画布</div>
+    <div class="tool" onclick="setWin()">窗口设置</div>
+    <div class="tool" onclick="delCtl()">删除选中</div>
+  </div>
+  <div id="canvaswrap">
+    <div id="winframe" onmousedown="blankDown(event)">
+      <div id="wintitlebar" onmousedown="winDragStart(event)">窗口标题</div>
+    </div>
+  </div>
+  <div id="props">
+    <h3>属性</h3>
+    <div id="propbox"><div style="color:var(--dim)">未选中控件<br><br>
+      <b style="color:var(--fg)">代码模板</b><br>
+      创建名为 窗口 的主窗口<br>
+      为 窗口 连接界面("/apps/界面.jui")<br>
+      绑定控件事件(btn1, "点确定")<br>
+      显示 窗口</div></div>
+  </div>
+</main>
+<div id="hint"></div>
+<script>
+"use strict";
+/* ============ 状态 ============ */
+let ctrls = [];          // {type,id,x,y,w,h,text,color,asset}
+let assets = {};         // 名字 -> {w,h,rgba:Uint32Array}
+let assetSeq = 1;
+let sel = -1;
+let winCfg = { w:400, h:300, title:"我的应用", resizable:1 };
+const SCALE = 0.85;
+
+/* ============ 工具 ============ */
+const $ = s => document.querySelector(s);
+function hint(msg, ms=1800){
+  const h = $("#hint"); h.textContent = msg; h.classList.add("show");
+  clearTimeout(h._t); h._t = setTimeout(()=>h.classList.remove("show"), ms);
+}
+function esc(s){ return String(s).replace(/\|/g,"/").replace(/\n/g," "); }
+function blankDown(ev){ if(ev.target.id==="winframe") unselect(); }
+
+/* ============ 窗口与画布 ============ */
+function renderWin(){
+  const f = $("#winframe");
+  f.style.width  = winCfg.w * SCALE + "px";
+  f.style.height = winCfg.h * SCALE + "px";
+  $("#wintitlebar").textContent = winCfg.title;
+  /* 窗口右下角缩放手柄 */
+  f.querySelectorAll(".winhandle").forEach(e=>e.remove());
+  const wh = document.createElement("div");
+  wh.className = "winhandle";
+  wh.style.cssText = `right:-7px;bottom:-7px;cursor:nwse-resize;`;
+  wh.onmousedown = winResizeStart;
+  f.appendChild(wh);
+  renderCtrls();
+}
+/* 窗口拖动 (标题栏) */
+function winDragStart(ev){
+  ev.stopPropagation();
+  const sx = ev.clientX, sy = ev.clientY;
+  const f = $("#winframe");
+  const ox = f.offsetLeft, oy = f.offsetTop;
+  document.body.style.cursor = "move";
+  function mv(e){
+    f.style.position = "relative";
+    f.style.marginLeft = (ox + e.clientX - sx) + "px";
+    f.style.marginTop  = (oy + e.clientY - sy) + "px";
+  }
+  function up(){ document.removeEventListener("mousemove",mv);
+                document.removeEventListener("mouseup",up);
+                document.body.style.cursor=""; }
+  document.addEventListener("mousemove",mv);
+  document.addEventListener("mouseup",up);
+}
+/* 窗口拖角缩放 */
+function winResizeStart(ev){
+  ev.stopPropagation();
+  const sx = ev.clientX, sy = ev.clientY;
+  const ow = winCfg.w, oh = winCfg.h;
+  document.body.style.cursor = "nwse-resize";
+  function mv(e){
+    winCfg.w = Math.max(100, Math.round(ow + (e.clientX - sx)/SCALE));
+    winCfg.h = Math.max(80,  Math.round(oh + (e.clientY - sy)/SCALE));
+    const f = $("#winframe");
+    f.style.width  = winCfg.w * SCALE + "px";
+    f.style.height = winCfg.h * SCALE + "px";
+    showProps(true);
+  }
+  function up(){ document.removeEventListener("mousemove",mv);
+                document.removeEventListener("mouseup",up);
+                document.body.style.cursor=""; }
+  document.addEventListener("mousemove",mv);
+  document.addEventListener("mouseup",up);
+}
+function setWin(){
+  const w = prompt("窗口宽", winCfg.w); if(w===null) return;
+  const h = prompt("窗口高", winCfg.h); if(h===null) return;
+  const t = prompt("窗口标题", winCfg.title); if(t===null) return;
+  const r = confirm("窗口可拉伸？\n（确定=可拉伸（默认），取消=不可拉伸）\n不可拉伸的窗口没有最大化键，鼠标到边边也不变双向箭头。");
+  winCfg.resizable = r ? 1 : 0;
+  winCfg = { w:+w||400, h:+h||300, title:t, resizable:winCfg.resizable };
+  renderWin();
+}
+
+/* ============ 控件 ============ */
+function addCtl(type, preset){
+  const def = {
+    button:{ w:80, h:32, text:"按钮" },
+    label :{ w:120,h:22, text:"标签" },
+input :{ w:160,h:32, text:"" },
+image :{ w:100,h:100, text:"" },
+scroll:{ w:16, h:200, text:"", vmax:10 },   /* 8.15: 垂直滚动条 (x 导出时内核自动贴右缘) */
+  }[type];
+  const c = Object.assign({
+    type, id: "c" + (ctrls.length+1),
+    x: 20 + (ctrls.length%5)*18, y: 20 + (ctrls.length%9)*16,
+    w:def.w, h:def.h, text:def.text,
+    color: type==="button" ? "3450D8" : "000000",
+    asset: ""
+  }, preset||{});
+  ctrls.push(c); sel = ctrls.length-1;
+  renderCtrls(); showProps();
+}
+function addImageCtl(){ addCtl("image"); importJpg(); }
+
+function delCtl(){
+  if(sel<0) return;
+  ctrls.splice(sel,1); sel = -1;
+  renderCtrls(); showProps();
+}
+function unselect(){ sel = -1; renderCtrls(); showProps(); }
+
+function renderCtrls(){
+  const f = $("#winframe");
+  f.querySelectorAll(".uctl,.handle").forEach(e=>e.remove());
+  ctrls.forEach((c,i)=>{
+    const d = document.createElement("div");
+    d.className = "uctl " + (c.type==="button"?"btn":c.type==="label"?"lbl":
+                              c.type==="input"?"inp":c.type==="scroll"?"scrl":"img") + (i===sel?" sel":"");
+    d.style.cssText = `left:${c.x*SCALE}px;top:${c.y*SCALE}px;`+
+                      `width:${c.w*SCALE}px;height:${c.h*SCALE}px;`+
+                      (c.type==="button"?`background:#${c.color};`:"");
+    if(c.type==="image" && c.asset && assets[c.asset]){
+      const a = assets[c.asset];
+      const cv = document.createElement("canvas");
+      cv.width = a.w; cv.height = a.h;
+      cv.style.width = "100%"; cv.style.height = "100%";
+      const ictx = cv.getContext("2d");
+      const id2 = ictx.createImageData(a.w, a.h);
+      new Uint32Array(id2.data.buffer).set(a.rgba);
+      ictx.putImageData(id2, 0, 0);
+      d.appendChild(cv);
+    } else {
+      d.textContent = c.type==="input" ? "输入框" :
+                      (c.type==="scroll" ? "▼" :
+                      (c.text || (c.type==="image"?"(空贴图)":"")));
+    }
+    d.onmousedown = ev => { ev.stopPropagation(); startDrag(ev, i, false); };
+    f.appendChild(d);
+    if(i===sel){
+      [[0,0],[.5,0],[1,0],[0,.5],[1,.5],[0,1],[.5,1],[1,1]].forEach(([hx,hy],k)=>{
+        const hd = document.createElement("div");
+        hd.className = "handle";
+        hd.style.left = (c.x + c.w*hx)*SCALE - 4 + "px";
+        hd.style.top  = (c.y + c.h*hy)*SCALE - 4 + "px";
+        hd.style.cursor = ["nwse-resize","ns-resize","nesw-resize","ew-resize",
+                            "ew-resize","nesw-resize","ns-resize","nwse-resize"][k];
+        hd.onmousedown = ev => { ev.stopPropagation(); startDrag(ev, i, true, k); };
+        f.appendChild(hd);
+      });
+    }
+  });
+}
+
+/* 拖动/缩放 */
+/* 8.18.1: 手柄分边语义 —— 之前八个手柄全走"改宽高"(仅右下角语义),
+ * 拖左上/右上/左下角时视觉上是右下角在动 (用户实报); 按 hidx 分:
+ * hx=0 拖左边 (x 跟随, 宽反向), hx=1 拖右边; hy 同理; 边中柄只动一条 */
+function startDrag(ev, i, resize, hidx){
+  sel = i; renderCtrls(); showProps();
+  const c = ctrls[i];
+  const sx = ev.clientX, sy = ev.clientY;
+  const ox = c.x, oy = c.y, ow = c.w, oh = c.h;
+  const hx = [0,.5,1,0,1,0,.5,1][hidx ?? 7];
+  const hy = [0,0,0,.5,.5,1,1,1][hidx ?? 7];
+  document.body.style.cursor = resize ? "nwse-resize" : "move";
+  function mv(e){
+    const dx = (e.clientX - sx)/SCALE, dy = (e.clientY - sy)/SCALE;
+    if(resize){
+      let nx = ox, ny = oy, nw = ow, nh = oh;
+      if(hx === 0){ nx = ox+dx; nw = ow-(nx-ox); if(nw < 8){ nx = ox+ow-8; nw = 8; } }
+      else if(hx === 1){ nw = ow+dx; if(nw < 8) nw = 8; }
+      if(hy === 0){ ny = oy+dy; nh = oh-(ny-oy); if(nh < 8){ ny = oy+oh-8; nh = 8; } }
+      else if(hy === 1){ nh = oh+dy; if(nh < 8) nh = 8; }
+      c.x = Math.max(0, Math.round(nx)); c.y = Math.max(0, Math.round(ny));
+      c.w = Math.round(nw); c.h = Math.round(nh);
+    }
+    else{ c.x = Math.max(0, Math.round(ox+dx)); c.y = Math.max(0, Math.round(oy+dy)); }
+    renderCtrls(); showProps(true);
+  }
+  function up(){ document.removeEventListener("mousemove",mv);
+                document.removeEventListener("mouseup",up);
+                document.body.style.cursor=""; }
+  document.addEventListener("mousemove",mv);
+  document.addEventListener("mouseup",up);
+}
+
+/* ============ 属性面板 ============ */
+function showProps(skipRebuild){
+  if(sel<0 || !ctrls[sel]){ $("#propbox").innerHTML =
+      `<div style="color:var(--dim)">未选中控件<br><br>点击左侧添加控件，<br>点击画布中的控件编辑属性</div>`;
+      return; }
+  const c = ctrls[sel];
+  if(!skipRebuild){
+    let html =
+      `<div class="prow"><label>类型</label><select disabled><option>${c.type}</option></select></div>`+
+      `<div class="prow"><label>id</label><input id="p_id" value="${c.id}"></div>`+
+      `<div class="prow"><label>x</label><input id="p_x" type="number" value="${c.x}"></div>`+
+      `<div class="prow"><label>y</label><input id="p_y" type="number" value="${c.y}"></div>`+
+      `<div class="prow"><label>宽</label><input id="p_w" type="number" value="${c.w}"></div>`+
+      `<div class="prow"><label>高</label><input id="p_h" type="number" value="${c.h}"></div>`;
+    if(c.type==="button"||c.type==="label")
+      html += `<div class="prow"><label>文本</label><input id="p_text" value="${esc(c.text)}"></div>`;
+    if(c.type==="button")
+      html += `<div class="prow"><label>颜色</label><input id="p_color" type="color" value="#${c.color}"></div>`;
+    if(c.type==="scroll")
+      html += `<div class="prow"><label>最大值</label><input id="p_vmax" type="number" value="${c.vmax||10}"></div>`;
+    if(c.type==="image")
+      html += `<div class="prow"><label>贴图</label>`+
+              `<button class="tbtn" style="flex:1" onclick="importJpg()">导入 JPG…</button></div>`+
+              `<div style="color:var(--dim);font-size:11px;margin:-4px 0 6px">当前: ${c.asset||"（无）"}</div>`;
+    html += `<div style="color:var(--dim);font-size:11px;margin-top:8px">
+              id 即应用代码里的控件变量名<br>
+              代码里加载本界面: 为 窗口变量 连接界面("/apps/文件名.jui")<br>
+              Delete 键删除选中控件</div>`;
+    $("#propbox").innerHTML = html;
+    ["id","x","y","w","h","text","color","vmax"].forEach(k=>{
+      const el = $("#p_"+k); if(!el) return;
+      el.oninput = ()=>{
+        if(k==="id"||k==="text") c[k] = el.value;
+        else if(k==="color") c.color = el.value.slice(1).toUpperCase();
+        else c[k] = +el.value;
+        renderCtrls();
+      };
+    });
+  }
+}
+
+document.addEventListener("keydown", e=>{
+  if(e.key==="Delete" && sel>=0 && document.activeElement.tagName!=="INPUT")
+    delCtl();
+});
+
+/* ============ JPG 贴图导入 ============ */
+function importJpg(){
+  const f = $("#importJpg");
+  f.onchange = ()=>{
+    const file = f.files[0]; f.value = "";
+    if(!file) return;
+    const rd = new FileReader();
+    rd.onload = ()=>{
+      const img = new Image();
+      img.onload = ()=>{
+        let w = img.width, h = img.height;
+        if(w>64 || h>64){ const s = Math.min(64/w, 64/h);
+                            w = Math.round(w*s)||1; h = Math.round(h*s)||1; }
+        const cv = document.createElement("canvas");
+        cv.width = w; cv.height = h;
+        const ctx = cv.getContext("2d");
+        ctx.drawImage(img, 0, 0, w, h);
+        const d = ctx.getImageData(0, 0, w, h);
+        const name = "img" + (assetSeq++);
+        assets[name] = { w, h, rgba: new Uint32Array(d.data.buffer.slice(0)) };
+        if(sel>=0 && ctrls[sel]){
+          ctrls[sel].asset = name;
+          if(ctrls[sel].type==="image"){ ctrls[sel].w = w; ctrls[sel].h = h; }
+        }
+        renderCtrls(); showProps();
+        hint("贴图已导入: " + name + ` (${w}×${h})`);
+      };
+      img.src = rd.result;
+    };
+    rd.readAsDataURL(file);
+  };
+  f.click();
+}
+
+/* ============ RLE (RGBA u32 游程) ============ */
+function rleEncode(arr){
+  const out = [];
+  let i = 0;
+  while(i < arr.length){
+    const v = arr[i]; let n = 1;
+    while(i+n < arr.length && arr[i+n]===v && n < 0xFFFF) n++;
+    out.push(n, v); i += n;
+  }
+  return new Uint32Array(out);
+}
+
+/* ============ 首尾对调 (自反) ============ */
+const SWAPN = 512;
+function swapEnds(u8){
+  const n = u8.length < SWAPN*2 ? Math.floor(u8.length/2) : SWAPN;
+  const head = u8.slice(0, n), tail = u8.slice(u8.length-n);
+  u8.set(tail, 0); u8.set(head, u8.length-n);
+  return u8;
+}
+
+/* ============ 组装 + 导出 ============ */
+function buildContainer(){
+  const usedNames = [...new Set(ctrls.filter(c=>c.asset).map(c=>c.asset))];
+  usedNames.forEach(n=>{ if(!assets[n]) throw "缺资源: " + n; });
+
+  const lines = [`win|w=${winCfg.w}|h=${winCfg.h}|title=${esc(winCfg.title)}|resizable=${winCfg.resizable ?? 1}`];
+  ctrls.forEach(c=>{
+    let s = c.type + "|id=" + c.id + "|x=" + c.x + "|y=" + c.y +
+            "|w=" + c.w + "|h=" + c.h;
+    if(c.type==="button"||c.type==="label") s += "|text=" + esc(c.text);
+    if(c.type==="button") s += "|color=" + c.color;
+    if(c.type==="scroll") s += "|vmax=" + (c.vmax||10);
+    if(c.asset) s += "|asset=" + c.asset;
+    lines.push(s);
+  });
+  const uiStr = new TextEncoder().encode(lines.join("\n") + "\n");
+
+  const rleMap = {};
+  usedNames.forEach(n=>{ rleMap[n] = rleEncode(assets[n].rgba); });
+
+  const R = usedNames.length;
+  const uiOff = 20 + 16*R;
+  let cur = uiOff + uiStr.length;
+  const entries = usedNames.map(n=>{
+    const total = 8 + rleMap[n].length*4;
+    const e = { n, off: cur, len: total };
+    cur += total;
+    return e;
+  });
+
+  const buf = new ArrayBuffer(cur);
+  const dv = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+  u8[0]=0x4A; u8[1]=0x55; u8[2]=0x49; u8[3]=0x31;   /* "JUI1" */
+  dv.setUint32(4, 1, true);
+  dv.setUint32(8, uiOff, true);
+  dv.setUint32(12, uiStr.length, true);
+  dv.setUint32(16, R, true);
+  entries.forEach((e,i)=>{
+    const b = 20 + i*16;
+    for(let k=0;k<8;k++) u8[b+k] = k < e.n.length ? e.n.charCodeAt(k) : 0;
+    dv.setUint32(b+8,  e.off, true);
+    dv.setUint32(b+12, e.len, true);
+  });
+  u8.set(uiStr, uiOff);
+  entries.forEach(e=>{
+    const a = assets[e.n], rle = rleMap[e.n];
+    dv.setUint32(e.off,   a.w, true);
+    dv.setUint32(e.off+4, a.h, true);
+    new Uint32Array(buf, e.off+8, rle.length).set(rle);
+  });
+
+  swapEnds(u8);   /* 混金烤: 呈"损坏"态 */
+  return new Blob([u8], {type:"application/octet-stream"});
+}
+
+function exportJui(){
+  try{
+    if(!ctrls.length){ hint("画布为空，先添加控件"); return; }
+    const ids = ctrls.map(c=>c.id);
+    if(new Set(ids).size !== ids.length){ hint("控件 id 有重复，请检查"); return; }
+    const blob = buildContainer();
+    /* 16KB 限制 (qithon 端 ubuf 16KB) */
+    if(blob.size > 16384){ hint(".jui 超过 16KB 限制 (" + blob.size + "B)，减少控件或图片"); return; }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = (winCfg.title || "ui") + ".jui";
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href), 3000);
+    hint("已导出 .jui（首尾 512B 已对调加密）");
+  }catch(err){ hint("导出失败: " + err); }
+}
+
+/* ============ 载入 .jui ============ */
+$("#loadFile").onchange = ev=>{
+  const f = ev.target.files[0]; ev.target.value = "";
+  if(!f) return;
+  f.arrayBuffer().then(raw=>{
+    const u8 = new Uint8Array(raw);
+    swapEnds(u8);                       /* 自反, 还原 */
+    if(u8[0]!==0x4A||u8[1]!==0x55||u8[2]!==0x49||u8[3]!==0x31){
+      hint("不是有效的 .jui（或格式不符）"); return; }
+    const dv = new DataView(raw);
+    const uiOff = dv.getUint32(8,true), uiLen = dv.getUint32(12,true);
+    const R = dv.getUint32(16,true);
+    assets = {};
+    for(let i=0;i<R;i++){
+      const b = 20+i*16;
+      const nm = String.fromCharCode(...u8.slice(b,b+8)).replace(/\0+$/,"");
+      const off = dv.getUint32(b+8,true), len = dv.getUint32(b+12,true);
+      const w = dv.getUint32(off,true), h = dv.getUint32(off+4,true);
+      const rle = new Uint32Array(raw, off+8, (len-8)/4);
+      const rgba = new Uint32Array(w*h);
+      let p = 0, q = 0;
+      while(q < rgba.length){
+        const cnt = rle[p++], val = rle[p++];
+        rgba.fill(val, q, q+cnt); q += cnt;
+      }
+      assets[nm] = { w, h, rgba };
+    }
+    const text = new TextDecoder().decode(u8.slice(uiOff, uiOff+uiLen));
+    ctrls = []; sel = -1;
+    text.split("\n").forEach(line=>{
+      if(!line.trim()) return;
+      const parts = line.split("|");
+      const kv = {};
+      for(let i=1;i<parts.length;i++){
+        const eq = parts[i].indexOf("=");
+        if(eq>0) kv[parts[i].slice(0,eq)] = parts[i].slice(eq+1);
+      }
+      if(parts[0]==="win"){
+        winCfg = { w:+kv.w||400, h:+kv.h||300, title:kv.title||"我的应用",
+                   resizable: kv.resizable!==undefined ? +kv.resizable : 1 };
+      } else {
+        addCtl(parts[0], {
+          id:kv.id, x:+kv.x||0, y:+kv.y||0, w:+kv.w||80, h:+kv.h||32,
+          text:kv.text||"", color:(kv.color||"3450D8").toUpperCase(),
+          asset:kv.asset||""
+        });
+      }
+    });
+    sel = -1; renderWin(); showProps();
+    hint("已载入 " + ctrls.length + " 个控件");
+  });
+};
+function loadJui(){ $("#loadFile").click(); }
+
+/* ============ 启动示例 ============ */
+addCtl("button", { id:"btn1", x:20,  y:20,  w:90, h:34, text:"确定" });
+addCtl("label",  { id:"lbl1", x:20,  y:80,  w:200,h:22, text:"你好 NDNUTO" });
+addCtl("input",  { id:"inp1", x:20,  y:120, w:180,h:32 });
+sel = -1;
+renderWin();
+showProps();
+</script>
+</body>
+</html>

@@ -6,7 +6,7 @@
 import os, subprocess, time, sys
 from datetime import datetime
 
-VMRUN = r"D:\vmware\vmrun.exe"
+VMRUN = r"D:\vmwaee\vmrun.exe"
 VMX = r"E:\vm\grnd\MS-DOS.vmx"
 SERIAL_LOG = r"E:\vm\grnd\serial.log"
 

@@ -64,9 +64,10 @@ static void build_temp_pagetables(void) {
     pml4[0] = (u64)PDPT_LO_PHYS | PRES | RW;
     /* PML4 slot 511 → PDPT_HI: higher half (0xFFFF........)
      * higher half canonical:
-     *   0xFFFFFFFF80000000: level4_idx = 511, pdpt_idx = 511, pd_idx = ?
+     *   0xFFFFFFFF80000000: level4_idx = 511, pdpt_idx = 510, pd_idx = 0
+     *   (bits 38:30 = 111111110 = 0x1FE = 510; 旧注释误写 511, 实测 #PF 证实)
      *   47:39 = PML4: ((0xFFFFFFFF80000000) >> 39) & 0x1FF = 0x1FF (511)
-     *   38:30 = PDPT: ((0xFFFFFFFF80000000) >> 30) & 0x1FF = 0x1FF (511)
+     *   38:30 = PDPT: ((0xFFFFFFFF80000000) >> 30) & 0x1FF = 0x1FE (510)
      *   29:21 = PD:   ((0xFFFFFFFF80000000) >> 21) & 0x1FF = 0x000 (0)
      */
     pml4[511] = (u64)PDPT_HI_PHYS | PRES | RW;
@@ -84,8 +85,8 @@ static void build_temp_pagetables(void) {
     pt_fill_2mb_pages(pd2, 2ULL<<30, 512, flags); /* 2GB .. 3GB   */
     pt_fill_2mb_pages(pd3, 3ULL<<30, 512, flags); /* 3GB .. 4GB   */
 
-    /* PDPT_HI[511] → PD_HI (1GB higher half starting at 0xFFFFFFFF80000000) */
-    pdpt_hi[511] = (u64)PD_HI_PHYS | PRES | RW;
+    /* PDPT_HI[510] → PD_HI (1GB higher half starting at 0xFFFFFFFF80000000) */
+    pdpt_hi[510] = (u64)PD_HI_PHYS | PRES | RW;
     /* PD_HI entries 0..511 map to phys 0..0..1GB-2MB.
      * PD index 0 starts at 0xFFFFFFFF80000000 (since base=0xFFFFFFFF80000000).
      * Actually offset: want 0xFFFFFFFF80000000 → paddr 0
@@ -95,16 +96,28 @@ static void build_temp_pagetables(void) {
     pt_fill_2mb_pages(pd_hi, 0, 512, flags);
 }
 
-/* ---------- 汇编 stub: 切换 CR3, 设置参数, jmp kmain ---------- */
+/* ---------- 汇编 stub: 切换 CR3, 设置参数, jmp kmain ----------
+ * efi_boot.asm 中 handoff_asm_enter 的参数约定:
+ *   rcx = pml4_phys, rdx = kernel_stack_top, r8 = kernel_entry, r9 = handoff_virt
+ */
 extern void handoff_asm_enter(u64 page_table_pml4_phys,
+                              u64 kernel_stack_top,
                               u64 kernel_entry_virt,
-                              u64 handoff_phys_rva_to_virt);
+                              u64 handoff_virt);
 
 /* ---- 内存映射/ExitBootServices ---- */
 static int do_exit_boot_services(handoff_t *h) {
     u64 *bs = (u64*)boot_ptr;
-    get_memmap_fn gmm  = (get_memmap_fn)bs[0x58/8];   /* GetMemoryMap */
+    /* GetMemoryMap 在多出的函数槽之前, 用标准偏移 0x38 (旧代码误用 0x58=SetTimer) */
+    get_memmap_fn gmm  = (get_memmap_fn)bs[0x38/8];   /* GetMemoryMap */
     exit_bs_fn    exbs = (exit_bs_fn)   bs[BS_OFFSET_EXIT_BOOT_SERVICES/8];
+
+    /* 布局诊断: 打印 EBS 附近各槽的值 (函数指针应形如 0x00FFxxxx, 数据槽是小值/0) */
+    dprint("[ebs] bs[0xD8]="); dprint_hex(bs[0xD8/8]);
+    dprint(" bs[0xE0]=");     dprint_hex(bs[0xE0/8]);
+    dprint(" bs[0xE8]=");     dprint_hex(bs[0xE8/8]);
+    dprint(" bs[0xF0]=");     dprint_hex(bs[0xF0/8]);
+    dprint(" bs[0x158]=");   dprint_hex(bs[0x158/8]); dnl();
 
     u64 buf_size = 0;
     u64 map_key = 0, desc_size = 0, cur_size;
@@ -131,12 +144,40 @@ static int do_exit_boot_services(handoff_t *h) {
     h->mem_map_desc_size = desc_size;
     h->mem_map_desc_ver  = desc_ver;
 
-    /* 3. ExitBootServices - 标准两次尝试法 */
-    s = exbs(image_handle, map_key);
-    if (s) {
-        cur_size = buf_size;
-        s = gmm(&cur_size, buf, &map_key, &desc_size, &desc_ver);
-        s |= exbs(image_handle, map_key);
+    /* 3. ExitBootServices
+     * 实测: 0xE8 = EBS (身份待 probe 确认), 但真调用 (MapKey 有效) 时固件在
+     *      退出回调遍历阶段 #UD @0x40 (VMware 固件兼容问题, 待修).
+     * M1 策略: 先用无效 MapKey(0) 探测身份 (EBS 对无效 key 应立即返回
+     *          EFI_INVALID_PARAMETER=2, 不进回调阶段, 安全),
+     *          然后暂时不真正退出 BS, 直接跳内核 (内核入口 cli 关可屏蔽中断). */
+    {
+        u64 probe = exbs(image_handle, 0);
+        dprint("[ebs] probe(key=0) st="); dprint_hex(probe); dnl();
+        if (probe == 0x8000000000000002ULL) {   /* EFI_INVALID_PARAMETER */
+            dprintln("[ebs] 0xE8 = ExitBootServices confirmed (invalid key -> INVALID_PARAMETER)");
+            dprintln("[ebs] M1: skip real EBS (firmware #UD in callback walk), jump to kernel");
+            return 0;   /* 假装成功: mem_map 已填, 内核不依赖 BS (入口 cli 关中断) */
+        }
+        /* probe != 2: 0xE8 可能不是 EBS, 旧设备上再尝试真退出 */
+        s = exbs(image_handle, map_key);
+        dprint("[ebs] real call st="); dprint_hex(s); dnl();
+        if (s) {
+            buf_size = 0;
+            s = gmm(&buf_size, 0, &map_key, &desc_size, &desc_ver);
+            if (buf_size == 0) return 4;
+            buf_size += desc_size * 32;
+            s = 0;
+            for (int try = 0; try < 5; try++) {
+                cur_size = buf_size;
+                s = gmm(&cur_size, buf, &map_key, &desc_size, &desc_ver);
+                if (s == 0) break;
+                buf_size += desc_size * 32;
+            }
+            if (s) return 5;
+            h->mem_map_size = buf_size;
+            s = exbs(image_handle, map_key);
+            dprint("[ebs] retry st="); dprint_hex(s); dnl();
+        }
     }
     return (int)s;
 }
@@ -164,6 +205,23 @@ void handoff_jump_kernel(u64 kernel_entry_virt,
     h->kernel_phys_end   = kernel_phys_end;
     h->kernel_virt_start = kernel_virt_start;
     h->kernel_entry      = kernel_entry_virt;
+
+    /* ---- initramfs: 落位在内核镜像之后的物理地址 ---- */
+    h->initramfs_phys = (kernel_phys_end + 0xFFFULL) & ~0xFFFULL;
+    h->initramfs_size = 0;
+    {
+        u64 init_size = 0;
+        int irc = loader_load_initramfs(h->initramfs_phys,
+                                        256ULL * 1024 * 1024, /* 上限 256MB */
+                                        &init_size);
+        if (irc) {
+            dprint("[handoff] WARN: initramfs load failed, code=");
+            dprint_dec((u64)irc); dnl();
+        } else {
+            h->initramfs_size = init_size;
+            dprintln("[handoff] initramfs ready");
+        }
+    }
 
     /* RuntimeServices 指针 (SystemTable 的第 2 个 u64, 即 gSystemTable->RuntimeServices)
      * UEFI System Table: Hdr(24 bytes) → FirmwareVendor(8) → FirmwareRevision(4) →
@@ -205,16 +263,23 @@ void handoff_jump_kernel(u64 kernel_entry_virt,
 
     dprintln("[handoff] calling ExitBootServices...");
     int rc = do_exit_boot_services(h);
+    /* dprint 走串口, ExitBootServices 之后依然可用 (ConOut 才失效) */
+    dprint("[handoff] ExitBootServices rc=");
+    dprint_dec((u64)rc); dnl();
     if (rc) {
-        /* 失败了，无法退回到 BS 后打印 ConOut (已无效) ，只能死循环 */
+        /* 失败了，只能死循环 */
         for (;;) __asm__ volatile ("hlt");
     }
 
-    /* 之后不能再调 dprint/dprintln (ConOut 已经无效) */
+    /* 之后 ConOut 已失效, 但串口仍可用 */
 
     /* RDI = handoff_t* (高半区虚拟地址, 不是物理地址!)
      * handoff 物理 0x6F000 → 高半区 0xFFFFFFFF80000000 + 0x6F000 */
     u64 handoff_virt = KERNEL_VIRT_OFFSET + HANDOFF_PHYS;
-    handoff_asm_enter(PML4_PHYS, kernel_entry_virt, handoff_virt);
+    dprint("[handoff] jump: cr3="); dprint_hex(PML4_PHYS);
+    dprint(" rsp=");      dprint_hex(TEMP_STACK);
+    dprint(" entry=");    dprint_hex(kernel_entry_virt);
+    dprint(" handoff=");  dprint_hex(handoff_virt); dnl();
+    handoff_asm_enter(PML4_PHYS, TEMP_STACK, kernel_entry_virt, handoff_virt);
     __builtin_unreachable();
 }

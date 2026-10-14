@@ -1,0 +1,6 @@
+win|w=700|h=400|title=NDNUTO 记事本
+button|id=保存按钮|x=12|y=0|w=150|h=32|text=保存到磁盘|color=3450D8
+button|id=打开按钮|x=170|y=0|w=150|h=32|text=从磁盘打开|color=3450D8
+button|id=擦除按钮|x=328|y=0|w=150|h=32|text=清空|color=3450D8
+label|id=编辑区|x=12|y=50|text=
+label|id=状态栏|x=12|y=90|text=记事本 v1: 打字编辑, 回车=保存, 退格=删除

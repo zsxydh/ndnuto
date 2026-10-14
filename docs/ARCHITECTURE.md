@@ -1,6 +1,11 @@
 ```markdown
 # GRND OS 架构设计文档 (v2)
 
+> ⚠️ **方案转向（2026-09-27）**：本文档第 5 节「Avian 集成 / Java 应用」方案**已废弃**。
+> 上层应用语言改为 **qithon 字节码虚拟机**（用户自制语言，见 [`QITHON-LANG.md`](./QITHON-LANG.md)），
+> 不再使用 Java / Avian JVM。整体实施路线见 [`ROADMAP.md`](./ROADMAP.md)。
+> 本文档的底层架构（Bootloader、内核、GOP、VFS、syscall）仍然有效，仅"应用层语言"部分以新文档为准。
+
 ## 1. 总体架构
 
 ```

@@ -1,0 +1,2 @@
+GRND initramfs v0.1
+build: phase-1

@@ -17,7 +17,8 @@ void dnl(void);
 void dprint_hex(u64 v);
 void dprint_dec(u64 v);
 
-/* ---- BootServices 函数偏移 (权威值, 来自 project_memory) ---- */
+/* ---- BootServices 函数偏移 (实测值, VMware BootServices 表在 HandleProtocol
+ *      附近比 UEFI 标准多一个槽, 之后函数整体 +8; 表头 HeaderSize=0x178 可证) ---- */
 #define BS_OFFSET_FREE_POOL          0x030
 #define BS_OFFSET_HANDLE_PROTOCOL    0x098
 #define BS_OFFSET_LOCATE_HANDLE      0x0B0
@@ -26,7 +27,10 @@ void dprint_dec(u64 v);
 #define BS_OFFSET_PROTOCOLS_PER_HANDLE 0x130
 #define BS_OFFSET_LOCATE_HANDLE_BUF  0x138
 #define BS_OFFSET_LOCATE_PROTOCOL    0x140
-#define BS_OFFSET_EXIT_BOOT_SERVICES 0x158
+/* ExitBootServices: 实测表锚点(HandleProtocol@0x98, LocateProtocol@0x140, ConnectController@0x108)
+ * 反推插入槽在表中部, EBS=标准0xE0+8=0xE8; 0xE0 处是 UnloadImage(返回 EFI_UNSUPPORTED=3) */
+#define BS_OFFSET_EXIT_BOOT_SERVICES 0x0E8
+/* GetMemoryMap 在插入槽之前, 保持标准偏移 0x38 */
 
 /* SimpleFileSystemProtocol GUID (EDK2)
  * 964E5B22-6459-11d2-8E39-00A0C969723B
@@ -55,6 +59,15 @@ int loader_load_kernel(u64 *out_entry_virt,
                        u64 *out_phys_start,
                        u64 *out_phys_end,
                        u64 *out_virt_start);
+
+/* 从启动设备读 /boot/initramfs.tar 到落位物理地址 load_phys
+ * 返回值: 0 = OK, 1 = 找不到 FS, 2 = 找不到文件, 3 = 超出 max_size
+ * *out_size = 实际字节数 */
+int loader_load_initramfs(u64 load_phys, u64 max_size, u64 *out_size);
+
+/* 8.22: 枚举所有启动卷, 读任意文件到 0x2000000 临时缓冲 (原地只读)
+ * 返回 0 = OK, 1 = 无 FS, 2 = 所有卷找不到; *out_buf 指向临时缓冲 */
+int loader_read_file_inplace(const char *path, u8 **out_buf, u64 *out_size);
 
 /* handoff.c */
 /* 收集信息 -> ExitBootServices -> 临时页表 -> jmp 内核

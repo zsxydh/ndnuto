@@ -2,7 +2,7 @@
 """build_all.py - 一键编译: Bootloader(PE) + Kernel(ELF64) + ISO
 在远程 Linux (192.168.2.100) 上执行，下载 grnd2.iso 和 kernel.elf
 """
-import paramiko, os, sys
+import paramiko, os, sys, shutil, subprocess
 
 LINUX_HOST = '192.168.2.100'
 LINUX_USER = 'zhangky'
@@ -22,6 +22,10 @@ BOOTLOADER_FILES = [
     'bootloader/hzk16.h',
     'bootloader/cursor_data.h',
     'bootloader/font_data.h',
+    'bootloader/jpeg.c',             # 8.22: baseline JPEG 解码器 (开机动画)
+    'bootloader/jpeg.h',
+    'bootloader/anim.c',             # 8.22: 开机动画播放器
+    'bootloader/anim.h',
 ]
 KERNEL_FILES = [
     'kernel/main.c',
@@ -37,17 +41,156 @@ KERNEL_FILES = [
     'kernel/arch/x86_64/isr.c',
     'kernel/arch/x86_64/isr.h',
     'kernel/arch/x86_64/isr_stub.S',
+    'kernel/arch/x86_64/paging.c',
+    'kernel/arch/x86_64/paging.h',
+    'kernel/fb/fb.c',
+    'kernel/fb/fb.h',
+    'kernel/fb/font.c',
+    'kernel/fb/font.h',
+    'kernel/fb/hzk16.h',
+    'kernel/fb/beam_data.h',
+    'kernel/drivers/ps2.c',
+    'kernel/drivers/ps2.h',
+    'kernel/drivers/ide.c',
+    'kernel/drivers/ide.h',
+    'kernel/drivers/pci.c',
+    'kernel/drivers/pci.h',
+    'kernel/drivers/svga.c',
+    'kernel/drivers/svga.h',
+    'kernel/drivers/virtio_gpu.c',   # 8.19: virtio-gpu 驱动 (QEMU)
+    'kernel/drivers/virtio_gpu.h',
     'kernel/mm/kheap.c',
     'kernel/mm/kheap.h',
+    'kernel/mm/pmm.c',
+    'kernel/mm/pmm.h',
+    'kernel/mm/vmm.c',
+    'kernel/mm/vmm.h',
+    'kernel/proc/proc.c',
+    'kernel/proc/proc.h',
+    'kernel/proc/syscall_entry.S',
+    'kernel/wm/wm.c',
+    'kernel/wm/wm.h',
+    'kernel/fs/ramfs.c',
+    'kernel/fs/ramfs.h',
+    'kernel/fs/fat16.c',
+    'kernel/fs/fat16.h',
+]
+APPS_FILES = [
+    'apps/prog_a.c',
+    'apps/prog_b.c',
+    'apps/qithon.c',
+    'apps/user.ld',
+    'initramfs/apps/demo.jky',           # qithon 演示脚本 (宿主机自测也要用)
+    'initramfs/apps/文件管理器.jky',     # 阶段 6: 文件管理器 (宿主机自测也要用)
+    'initramfs/apps/文件查看器.jky',     # 阶段 8: 文件查看器
+    'initramfs/apps/桌面.jky',           # 阶段 8: 桌面环境 (宿主机自测也要用)
+    'initramfs/apps/记事本.jky',           # 阶段 8.7: 记事本 (宿主机自测也要用)
+    'initramfs/apps/演示应用.jky',           # 阶段 8.8: .jui 加载演示
+    'initramfs/apps/演示界面.jui',           # 阶段 8.8: .jui 界面文件 (加密容器)
+    'initramfs/apps/文件管理器界面.jui',     # 8.16: 内置应用 UI 全部 JUI 化 (tools/ui/*.juit 源文本)
+    'initramfs/apps/文件查看器界面.jui',
+    'initramfs/apps/记事本界面.jui',
+    'initramfs/apps/终端界面.jui',
+    'initramfs/apps/设置界面.jui',
+    'initramfs/apps/任务管理器界面.jui',
+    'initramfs/apps/设置.jky',               # 阶段 8.8: 设置应用
+    'initramfs/apps/任务管理器.jky',           # 阶段 8.9: 任务管理器
+    'initramfs/apps/终端.jky',               # 阶段 8.11: Linux 风格终端
+    'initramfs/apps/文件管理器.jkl',     # 阶段 8: 桌面快捷方式 (一行=目标 .qbc 路径)
+    'initramfs/apps/文件查看器.jkl',     # 阶段 8: 桌面快捷方式
+    'initramfs/apps/记事本.jkl',         # 阶段 8.7: 记事本快捷方式
+    'initramfs/apps/演示应用.jkl',       # 阶段 8.8: 演示应用快捷方式
+    'initramfs/apps/设置.jkl',           # 阶段 8.8: 设置快捷方式
+    'initramfs/apps/任务管理器.jkl',       # 阶段 8.9: 任务管理器快捷方式
+    'initramfs/apps/终端.jkl',           # 阶段 8.11: 终端快捷方式
 ]
 COMMON_FILES = [
     'include/handoff.h',
 ]
+ROOT_FILES = [
+    'initramfs.tar',      # 由 scripts/build_initramfs.py 生成为仓库根目录 initramfs.tar
+]
+
+# ---------- 远程构建脚本: 用户程序 (flat binary @0x400000, 多页) ----------
+BUILD_APPS_SH = r'''#!/bin/bash
+set -e
+cd ''' + REMOTE_DIR + r'''/apps
+CC=x86_64-linux-gnu-gcc
+UFLAGS="-ffreestanding -fno-pie -no-pie -fno-stack-protector -fno-builtin -nostdlib -mno-red-zone -fno-asynchronous-unwind-tables -O2 -fno-strict-aliasing"
+for P in a b; do
+  echo "-- build apps/prog_$P.c"
+  $CC $UFLAGS -T user.ld prog_$P.c -o prog_$P.elf
+  x86_64-linux-gnu-objcopy -O binary prog_$P.elf prog_$P.bin
+  SZ=$(stat -c%s prog_$P.bin)
+  echo "  prog_$P.bin: $SZ bytes"
+done
+
+echo "-- build apps/qithon.c (qithon 运行时, 多页大程序)"
+$CC $UFLAGS -T user.ld qithon.c -o qithon.elf
+x86_64-linux-gnu-objcopy -O binary qithon.elf qithon.bin
+SZ=$(stat -c%s qithon.bin)
+echo "  qithon.bin: $SZ bytes (代码区文件尺寸上限 786432)"
+if [ "$SZ" -gt 786432 ]; then
+  echo "ERROR: qithon.bin too big ($SZ > 786432)"
+  exit 1
+fi
+
+echo "-- host 自测: 同一份解释器源码在宿主机直接跑脚本 (输出供与实机串口对照)"
+gcc -DQITHON_HOST_TEST -O1 -Wall qithon.c -o qtest_host
+echo "===== [qithon 宿主机自测 1/4: demo.jky] ====="
+./qtest_host ../initramfs/apps/demo.jky
+echo "===== [宿主机自测 1/4 结束] ====="
+echo "===== [qithon 宿主机自测 2/4: 文件管理器.jky] ====="
+./qtest_host "../initramfs/apps/文件管理器.jky"
+echo "===== [宿主机自测 2/4 结束] ====="
+echo "===== [qithon 宿主机自测 3/4: 文件查看器.jky] ====="
+./qtest_host "../initramfs/apps/文件查看器.jky"
+echo "===== [宿主机自测 3/4 结束] ====="
+echo "===== [qithon 宿主机自测 4/4: 桌面.jky] ====="
+./qtest_host "../initramfs/apps/桌面.jky"
+echo "===== [宿主机自测 4 结束] ====="
+echo "===== [qithon 宿主机自测 5/5: 记事本.jky] ====="
+./qtest_host "../initramfs/apps/记事本.jky"
+echo "===== [宿主机自测 5 结束] ====="
+echo "===== [qithon 宿主机自测 6: 演示应用.jky (.jui 解析链)] ====="
+./qtest_host "../initramfs/apps/演示应用.jky"
+echo "===== [宿主机自测 6 结束] ====="
+echo "===== [qithon 宿主机自测 7: 终端.jky] ====="
+./qtest_host "../initramfs/apps/终端.jky"
+echo "===== [宿主机自测 7 结束] ====="
+echo "===== [qithon 宿主机自测 8: 任务管理器.jky] ====="
+./qtest_host "../initramfs/apps/任务管理器.jky"
+echo "===== [宿主机自测 8 结束] ====="
+echo "===== [宿主机自测 4/4 结束] ====="
+
+echo "-- 阶段 8: 编译 .jky -> .qbc (AST 字节码, 不可读)"
+./qtest_host ../initramfs/apps/demo.jky --compile ../initramfs/apps/demo.qbc
+./qtest_host "../initramfs/apps/文件管理器.jky" --compile "../initramfs/apps/文件管理器.qbc"
+./qtest_host "../initramfs/apps/文件查看器.jky" --compile "../initramfs/apps/文件查看器.qbc"
+./qtest_host "../initramfs/apps/桌面.jky" --compile "../initramfs/apps/桌面.qbc"
+./qtest_host "../initramfs/apps/记事本.jky" --compile "../initramfs/apps/记事本.qbc"
+./qtest_host "../initramfs/apps/演示应用.jky" --compile "../initramfs/apps/演示应用.qbc"
+./qtest_host "../initramfs/apps/设置.jky" --compile "../initramfs/apps/设置.qbc"
+./qtest_host "../initramfs/apps/任务管理器.jky" --compile "../initramfs/apps/任务管理器.qbc"
+./qtest_host "../initramfs/apps/终端.jky" --compile "../initramfs/apps/终端.qbc"
+echo APPS_BUILD_DONE
+'''
 
 # ---------- 远程构建脚本 ----------
 BUILD_SH = r"""#!/bin/bash
 set -e
 cd """ + REMOTE_DIR + r"""
+
+echo "================================"
+echo " STEP 0: 清理旧构建残留 (旧 .o/旧 ELF 防止混入新产物)"
+echo "================================"
+rm -rf iso_contents
+mkdir -p iso_contents/EFI/BOOT iso_contents/boot
+rm -f efi.img grnd.iso
+find bootloader kernel -name '*.o' -delete
+rm -f bootloader/BOOTX64.EFI bootloader/BOOTX64_fixed.efi
+rm -f kernel/kernel.elf kernel/kernel_fixed.elf
+echo "  清理完成 (残留 .o 数: $(find bootloader kernel -name '*.o' | wc -l))"
 
 echo "================================"
 echo " STEP 1: Build GRND Bootloader (PE)"
@@ -59,19 +202,29 @@ nasm -f win64 efi_boot.asm -o efi_boot.o
 
 echo "-- 1b: gcc boot_main.c (mingw)"
 x86_64-w64-mingw32-gcc -m64 -ffreestanding -fno-pie -fno-stack-protector \
-  -fno-builtin -nostdlib -c boot_main.c -o boot_main.o -O0 -Wall \
+  -fno-builtin -nostdlib -mno-stack-arg-probe -c boot_main.c -o boot_main.o -O0 -Wall \
+  -fno-asynchronous-unwind-tables -mcmodel=large -I ../include \
+  2>&1 | grep -v "^$" || true
+
+echo "-- 1b2: gcc jpeg.c + anim.c (开机动画, -O2)"
+x86_64-w64-mingw32-gcc -m64 -ffreestanding -fno-pie -fno-stack-protector \
+  -fno-builtin -nostdlib -mno-stack-arg-probe -c jpeg.c -o jpeg.o -O2 -Wall \
+  -fno-asynchronous-unwind-tables -mcmodel=large -I ../include \
+  2>&1 | grep -v "^$" || true
+x86_64-w64-mingw32-gcc -m64 -ffreestanding -fno-pie -fno-stack-protector \
+  -fno-builtin -nostdlib -mno-stack-arg-probe -c anim.c -o anim.o -O2 -Wall \
   -fno-asynchronous-unwind-tables -mcmodel=large -I ../include \
   2>&1 | grep -v "^$" || true
 
 echo "-- 1c: gcc loader.c"
 x86_64-w64-mingw32-gcc -m64 -ffreestanding -fno-pie -fno-stack-protector \
-  -fno-builtin -nostdlib -c loader.c -o loader.o -O0 -Wall \
+  -fno-builtin -nostdlib -mno-stack-arg-probe -c loader.c -o loader.o -O0 -Wall \
   -fno-asynchronous-unwind-tables -mcmodel=large -I ../include \
   2>&1 | grep -v "^$" || true
 
 echo "-- 1d: gcc handoff.c"
 x86_64-w64-mingw32-gcc -m64 -ffreestanding -fno-pie -fno-stack-protector \
-  -fno-builtin -nostdlib -c handoff.c -o handoff.o -O0 -Wall \
+  -fno-builtin -nostdlib -mno-stack-arg-probe -c handoff.c -o handoff.o -O0 -Wall \
   -fno-asynchronous-unwind-tables -mcmodel=large -I ../include \
   2>&1 | grep -v "^$" || true
 
@@ -81,7 +234,7 @@ x86_64-w64-mingw32-ld -m i386pep \
   --subsystem 10:10 \
   --entry efi_main \
   -o BOOTX64.EFI \
-  efi_boot.o boot_main.o loader.o handoff.o 2>&1
+  efi_boot.o boot_main.o jpeg.o anim.o loader.o handoff.o 2>&1
 
 x86_64-w64-mingw32-objcopy --set-section-flags .bss=alloc,load,data,contents \
   BOOTX64.EFI BOOTX64_fixed.efi 2>&1 && mv BOOTX64_fixed.efi BOOTX64.EFI
@@ -100,10 +253,12 @@ if command -v x86_64-linux-gnu-gcc >/dev/null 2>&1; then
   CC=x86_64-linux-gnu-gcc
   LD=x86_64-linux-gnu-ld
   OBJCOPY=x86_64-linux-gnu-objcopy
+  OBJDUMP=x86_64-linux-gnu-objdump
 elif command -v x86_64-elf-gcc >/dev/null 2>&1; then
   CC=x86_64-elf-gcc
   LD=x86_64-elf-ld
   OBJCOPY=x86_64-elf-objcopy
+  OBJDUMP=x86_64-elf-objdump
 else
   echo "ERROR: no x86_64 cross-compiler found (need x86_64-linux-gnu-gcc or x86_64-elf-gcc)"
   exit 1
@@ -111,7 +266,7 @@ fi
 echo "  using CC=$CC  LD=$LD"
 
 CFLAGS="-ffreestanding -fno-pie -fno-stack-protector -fno-builtin \
--nostdlib -O0 -Wall -fno-asynchronous-unwind-tables -mcmodel=large \
+-nostdlib -O2 -fno-strict-aliasing -Wall -fno-asynchronous-unwind-tables -mcmodel=large \
 -mno-red-zone -fno-pic -I ../include"
 
 OBJS=""
@@ -135,12 +290,26 @@ compile arch/x86_64/gdt.c
 compile arch/x86_64/idt.c
 compile arch/x86_64/isr.c
 compile arch/x86_64/isr_stub.S
+compile arch/x86_64/paging.c
+compile fb/fb.c
+compile fb/font.c
+compile drivers/ps2.c
+compile drivers/ide.c
+compile drivers/pci.c
+compile drivers/svga.c
+compile drivers/virtio_gpu.c
 compile mm/kheap.c
+compile mm/pmm.c
+compile mm/vmm.c
+compile proc/proc.c
+compile proc/syscall_entry.S
+compile wm/wm.c
+compile fs/ramfs.c
+compile fs/fat16.c
 
 echo "-- ld kernel.elf (link at 0xFFFFFFFF80100000)"
 $LD -n -T kernel.ld -o kernel.elf $OBJS
 
-$OBJCOPY --set-section-flags .bss=alloc,load,contents kernel.elf kernel_fixed.elf 2>/dev/null && mv kernel_fixed.elf kernel.elf || true
 echo "  kernel.elf: $(stat -c%s kernel.elf) 字节"
 echo ""
 file kernel.elf
@@ -159,8 +328,8 @@ echo "================================"
 # 3.1 拷贝 kernel.elf 进 EFI 根 (供 SimpleFileSystemProtocol 打开)
 cp iso_contents/boot/kernel.elf iso_contents/EFI/BOOT/kernel.elf
 
-# 3.2 创建 FAT16 (16MB 足够放 BOOTX64 + kernel)
-dd if=/dev/zero of=efi.img bs=512 count=32768 2>/dev/null
+# 3.2 创建 FAT16 (32MB: 放 BOOTX64 + kernel.elf + initramfs 含 ~18MB 字体)
+dd if=/dev/zero of=efi.img bs=512 count=65536 2>/dev/null
 mkfs.fat -F 16 -n "GRND" -i 0x12345678 efi.img 2>&1 || true
 
 # 3.3 填充 efi.img: /EFI/BOOT/BOOTX64.EFI + /EFI/BOOT/kernel.elf
@@ -171,6 +340,25 @@ mcopy -i efi.img iso_contents/EFI/BOOT/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i efi.img iso_contents/EFI/BOOT/kernel.elf  ::/EFI/BOOT/kernel.elf
 mcopy -i efi.img iso_contents/boot/kernel.elf           ::/boot/kernel.elf
 mdir  -i efi.img -s :: || true
+
+# 3.3.5 把 initramfs.tar 打进 efi.img (bootloader 从 \boot\initramfs.tar 读取)
+mcopy -i efi.img initramfs.tar ::/boot/initramfs.tar
+cp initramfs.tar iso_contents/boot/initramfs.tar
+echo "  efi.img /boot 内容:"; mdir -i efi.img ::/boot 2>/dev/null || true
+
+# 3.3.7 开机动画 anim.tar (8.22: 仅 --release 上传; 开发版不存在则自动跳过,
+#      bootloader 打不开 \boot\anim.tar 即秒进内核 —— 零代码 if)
+if [ -f anim.tar ]; then
+  mcopy -i efi.img anim.tar ::/boot/anim.tar
+  cp anim.tar iso_contents/boot/anim.tar
+  echo "  anim.tar -> efi.img /boot/ (发布版, 开机动画已打包)"
+else
+  echo "  anim.tar 不存在, 开机动画跳过 (开发版)"
+fi
+
+# 3.3.6 把 efi.img 放进 iso_contents (xorriso -b 需要它作为 El Torito 启动镜像)
+cp efi.img iso_contents/efi.img
+ls -la iso_contents/
 
 # 3.4 生成 ISO
 xorriso -as mkisofs \
@@ -191,10 +379,27 @@ echo "ISO 结构 (内置文件):"
 xorriso -indev grnd.iso -ls 2>&1 | head -30 || true
 """
 
+def pack_anim_tar():
+    """8.22: 发布版开机动画打包: 113 帧 baseline JPEG (字典序=播放序) -> USTAR tar"""
+    import tarfile
+    src = os.path.join(ROOT, 'start ico', 'start1_压缩')
+    out = os.path.join(ROOT, '.temp', 'anim.tar')
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    files = sorted(f for f in os.listdir(src) if f.lower().endswith('.jpg'))
+    if len(files) < 100:
+        print(f'  [WARN] 动画帧仅 {len(files)} 张, 素材目录异常?')
+    with tarfile.open(out, 'w', format=tarfile.USTAR_FORMAT) as tf:
+        for f in files:
+            tf.add(os.path.join(src, f), arcname=f)
+    print(f'  [anim] {len(files)} 帧 -> {out} ({os.path.getsize(out)} B)')
+    return out
+
+
 def main():
+    release = '--release' in sys.argv
     ssh = paramiko.SSHClient()
     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    print(f"连接 {LINUX_HOST}...")
+    print(f"连接 {LINUX_HOST}..." + ("（发布版：含开机动画）" if release else "（开发版）"))
     ssh.connect(LINUX_HOST, username=LINUX_USER, password=LINUX_PASS, timeout=15)
 
     # 创建远程目录
@@ -204,18 +409,27 @@ def main():
               f'{REMOTE_DIR}/kernel/lib',
               f'{REMOTE_DIR}/kernel/arch',
               f'{REMOTE_DIR}/kernel/arch/x86_64',
+              f'{REMOTE_DIR}/kernel/fb',
+              f'{REMOTE_DIR}/kernel/drivers',
               f'{REMOTE_DIR}/kernel/mm',
+              f'{REMOTE_DIR}/kernel/proc',
+              f'{REMOTE_DIR}/kernel/wm',
+              f'{REMOTE_DIR}/kernel/fs',
+              f'{REMOTE_DIR}/apps',
               f'{REMOTE_DIR}/include',
+              f'{REMOTE_DIR}/initramfs',
+              f'{REMOTE_DIR}/initramfs/apps',
               f'{REMOTE_DIR}/iso_contents',
               f'{REMOTE_DIR}/iso_contents/EFI',
               f'{REMOTE_DIR}/iso_contents/EFI/BOOT',
               f'{REMOTE_DIR}/iso_contents/boot']:
         ssh.exec_command(f'mkdir -p {d}')[1].read()
 
-    # 上传文件
+    # 上传文件 (initramfs.tar 稍后单独传: 需先编译用户程序并重打包)
     print("\n上传源文件...")
     sftp = ssh.open_sftp()
-    all_files = list(BOOTLOADER_FILES) + list(KERNEL_FILES) + list(COMMON_FILES)
+    all_files = list(BOOTLOADER_FILES) + list(KERNEL_FILES) + \
+                list(COMMON_FILES) + list(APPS_FILES)
     for f in all_files:
         local = os.path.join(ROOT, f)
         remote = f'{REMOTE_DIR}/{f}'
@@ -227,9 +441,110 @@ def main():
             print(f"  {f} ({os.path.getsize(local)} B)")
         else:
             print(f"  [SKIP] {f} 不存在")
+    # anim.tar 生命周期由本次构建模式决定: 开发版清远程残留防误打包,
+    # 发布版上传覆盖 (远程脚本不清理 —— STEP 0 若 rm 会把刚上传的删掉)
+    if release:
+        anim_local = pack_anim_tar()
+        sftp.put(anim_local, f'{REMOTE_DIR}/anim.tar')
+        print(f"  anim.tar -> {REMOTE_DIR}/anim.tar (发布版开机动画)")
+    else:
+        sftp.close()
+        ssh.exec_command(f'rm -f {REMOTE_DIR}/anim.tar')[1].read()
+        print(f"  anim.tar: 开发版, 清除远程残留")
+        sftp = ssh.open_sftp()
     sftp.close()
 
+    # ---- 阶段 A: 远程编译用户程序 -> flat binary ----
+    print("\n====== 阶段 A: 编译用户程序 ======")
+    apps_sh = os.path.join(ROOT, 'scripts', '_apps_gen.sh')
+    with open(apps_sh, 'w', newline='\n') as f:
+        f.write(BUILD_APPS_SH)
+    sftp = ssh.open_sftp()
+    sftp.put(apps_sh, f'{REMOTE_DIR}/build_apps.sh')
+    sftp.chmod(f'{REMOTE_DIR}/build_apps.sh', 0o755)
+    sftp.close()
+    try: os.remove(apps_sh)
+    except: pass
+
+    stdin, stdout, stderr = ssh.exec_command(
+        f'cd {REMOTE_DIR} && bash build_apps.sh 2>&1', timeout=300)
+    apps_out = stdout.read().decode('utf-8', errors='replace')
+    print(apps_out)
+    if 'APPS_BUILD_DONE' not in apps_out:
+        print("用户程序编译失败, 中止")
+        ssh.close()
+        return 1
+
+    # 下载用户程序 -> 本地 build/ + initramfs/apps/ (供 initramfs 重打包)
+    sftp = ssh.open_sftp()
+    for p in ['a', 'b']:
+        rbin = f'{REMOTE_DIR}/apps/prog_{p}.bin'
+        lbin = os.path.join(ROOT, 'build', f'prog_{p}.bin')
+        try: os.remove(lbin)
+        except: pass
+        sftp.get(rbin, lbin)
+        dst = os.path.join(ROOT, 'initramfs', 'apps', f'prog_{p}.bin')
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(lbin, 'rb') as fi, open(dst, 'wb') as fo:
+            fo.write(fi.read())
+        print(f"  prog_{p}.bin -> build/ + initramfs/apps/ ({os.path.getsize(lbin)} B)")
+    # qithon 运行时 (大程序, 打进 initramfs 供内核启动)
+    rbin = f'{REMOTE_DIR}/apps/qithon.bin'
+    lbin = os.path.join(ROOT, 'build', 'qithon.bin')
+    try: os.remove(lbin)
+    except: pass
+    sftp.get(rbin, lbin)
+    dst = os.path.join(ROOT, 'initramfs', 'apps', 'qithon.bin')
+    with open(lbin, 'rb') as fi, open(dst, 'wb') as fo:
+        fo.write(fi.read())
+    print(f"  qithon.bin -> build/ + initramfs/apps/ ({os.path.getsize(lbin)} B)")
+
+    # 阶段 8: 下载 .qbc 字节码 (远程编译生成)
+    for qbc in ['demo.qbc', '文件管理器.qbc', '文件查看器.qbc', '桌面.qbc', '记事本.qbc', '演示应用.qbc', '设置.qbc', '任务管理器.qbc', '终端.qbc']:
+        rb = f'{REMOTE_DIR}/initramfs/apps/{qbc}'
+        lb = os.path.join(ROOT, 'initramfs', 'apps', qbc)
+        try:
+            sftp.get(rb, lb)
+            print(f"  {qbc} -> initramfs/apps/ ({os.path.getsize(lb)} B)")
+        except Exception as e:
+            print(f"  [WARN] {qbc} 下载失败: {e}")
+    sftp.close()
+
+    # ---- 阶段 7: 拷字体进 initramfs/boot/font.ttf (优先雅黑 msyh.ttc, 回退黑体 simhei.ttf)
+    print("\n====== 阶段 7: 字体准备 ======")
+    font_dst = os.path.join(ROOT, 'initramfs', 'boot', 'font.ttf')
+    os.makedirs(os.path.dirname(font_dst), exist_ok=True)
+    font_src = None
+    for cand in [r'C:\Windows\Fonts\msyh.ttc', r'C:\Windows\Fonts\simhei.ttf']:
+        if os.path.exists(cand):
+            font_src = cand; break
+    if font_src:
+        shutil.copy2(font_src, font_dst)
+        print(f"  字体: {font_src} -> initramfs/boot/font.ttf ({os.path.getsize(font_dst)} B)")
+    else:
+        print("  [WARN] 未找到字体 (msyh.ttc/simhei.ttf), font 引擎将回落 hzk16")
+        try: os.remove(font_dst)
+        except: pass
+
+    # ---- 阶段 B: 本地重打包 initramfs (含用户程序 + 字体) 并上传 ----
+    print("\n====== 阶段 B: 重打包 initramfs ======")
+    r = subprocess.run([sys.executable,
+                        os.path.join(ROOT, 'scripts', 'build_initramfs.py')],
+                       capture_output=True, text=True)
+    print(r.stdout)
+    if r.returncode != 0:
+        print("initramfs 打包失败:", r.stderr)
+        ssh.close()
+        return 1
+
+    sftp = ssh.open_sftp()
+    sftp.put(os.path.join(ROOT, 'initramfs.tar'), f'{REMOTE_DIR}/initramfs.tar')
+    print(f"  initramfs.tar 已上传 ({os.path.getsize(os.path.join(ROOT, 'initramfs.tar'))} B)")
+    sftp.close()
+
+    # ---- 阶段 C: 远程主构建 ----
     # 上传构建脚本
+    print("\n====== 阶段 C: 远程主构建 ======")
     script_path = os.path.join(ROOT, 'scripts', '_build_gen.sh')
     with open(script_path, 'w', newline='\n') as f:
         f.write(BUILD_SH)
@@ -241,7 +556,6 @@ def main():
     except: pass
 
     # 执行构建
-    print("\n====== 开始远程构建 ======")
     stdin, stdout, stderr = ssh.exec_command(
         f'cd {REMOTE_DIR} && bash build.sh 2>&1',
         timeout=600)
@@ -254,6 +568,7 @@ def main():
 
     # 下载产物
     print("\n下载产物...")
+    os.makedirs(os.path.join(ROOT, 'build'), exist_ok=True)
     sftp = ssh.open_sftp()
     downloads = [
         (f'{REMOTE_DIR}/grnd.iso',         os.path.join(ROOT, 'build', 'grnd2.iso')),
@@ -272,6 +587,21 @@ def main():
         except Exception as e:
             print(f"  FAIL {remote_file}: {e}")
     sftp.close()
+
+    # 同步到桌面(覆盖, 不备份) — 用户约定: 编译完的产物统一扔桌面方便管理
+    # 用 USERPROFILE 环境变量定位真实用户目录(本机用户目录不在 C 盘, 在 D:\Users\zhangky)
+    try:
+        user_profile = os.environ.get('USERPROFILE') or os.path.expanduser('~')
+        desktop_iso = os.path.join(user_profile, 'Desktop', 'grnd2.iso')
+        local_iso = os.path.join(ROOT, 'build', 'grnd2.iso')
+        if os.path.exists(local_iso):
+            shutil.copy2(local_iso, desktop_iso)
+            print(f"  桌面镜像: {desktop_iso} ({os.path.getsize(desktop_iso)} B)")
+        else:
+            print("  [WARN] 未找到本地 grnd2.iso, 跳过桌面同步")
+    except Exception as e:
+        print(f"  [WARN] 复制到桌面失败: {e}")
+
     ssh.close()
     print("\n完成!")
 

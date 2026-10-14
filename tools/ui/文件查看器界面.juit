@@ -1,0 +1,6 @@
+win|w=700|h=420|title=NDNUTO 文件查看器
+button|id=上级按钮|x=12|y=0|w=120|h=32|text=返回上一级|color=3450D8
+button|id=刷新按钮|x=140|y=0|w=120|h=32|text=刷新列表|color=3450D8
+button|id=退出按钮|x=268|y=0|w=120|h=32|text=退出查看器|color=3450D8
+label|id=路径标签|x=400|y=0|text=[根目录]
+label|id=内容标签|x=12|y=42|text=点击 .txt 文件查看内容

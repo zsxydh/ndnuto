@@ -1,4 +1,4 @@
-/* ============================================================
+﻿/* ============================================================
  * GRND Bootloader: ELF64 Loader
  * 通过 UEFI SimpleFileSystemProtocol 读 /boot/kernel.elf
  * 解析 ELF64, 把 PT_LOAD 段拷贝到目标物理地址
@@ -86,20 +86,26 @@ static void ascii_to_utf16(const char *src, u16 *dst, u32 dst_len) {
     dst[i] = 0;
 }
 
-/* 读文件 (简化版: 只支持文件大小 <= 16MB, 单次 Read) */
+/* 读文件 (简化版: 只支持文件大小 <= 32MB, 单次 Read) */
 static u8 *read_file_via_fs(efi_simple_fs_t *fs, const char *path, u64 *out_size) {
     if (!fs || !path) return 0;
 
     EFI_FILE_PROTOCOL *root = 0;
     u64 s = fs->OpenVolume(fs, &root);
-    if (s || !root) return 0;
+    if (s || !root) {
+        dprint("[rf] OpenVolume st="); dprint_hex(s); dnl();
+        return 0;
+    }
 
     u16 wpath[256];
     ascii_to_utf16(path, wpath, 256);
-    /* UEFI File.Open mode: 0x8000000000000001 = Read */
+    /* UEFI File.Open mode: EFI_FILE_MODE_READ = 0x1
+     * 注意: 不能用 0x8000000000000001 (CREATE|READ),
+     * EDK2 FAT 驱动要求 CREATE 必须伴随 WRITE, 否则返回 EFI_INVALID_PARAMETER */
     EFI_FILE_PROTOCOL *fp = 0;
-    s = root->Open(root, &fp, wpath, 0x8000000000000001ULL, 0);
+    s = root->Open(root, &fp, wpath, 0x0000000000000001ULL, 0);
     if (s || !fp) {
+        dprint("[rf] Open '"); dprint(path); dprint("' st="); dprint_hex(s); dnl();
         root->Close(root);
         return 0;
     }
@@ -110,7 +116,9 @@ static u8 *read_file_via_fs(efi_simple_fs_t *fs, const char *path, u64 *out_size
     u64 sz = 0;
     s |= fp->GetPosition(fp, &sz);
     s |= fp->SetPosition(fp, 0);
-    if (s || sz == 0 || sz > 16 * 1024 * 1024) {
+    if (s || sz == 0 || sz > 32 * 1024 * 1024) {
+        dprint("[rf] '"); dprint(path); dprint("' size query st="); dprint_hex(s);
+        dprint(" sz="); dprint_dec(sz); dnl();
         fp->Close(fp); root->Close(root);
         return 0;
     }
@@ -125,11 +133,45 @@ static u8 *read_file_via_fs(efi_simple_fs_t *fs, const char *path, u64 *out_size
     if (sz > buf_cap) { fp->Close(fp); root->Close(root); return 0; }
     u64 read_size = buf_cap;
     s = fp->Read(fp, &read_size, buf);
+    if (s || read_size < sz) {
+        dprint("[rf] '"); dprint(path); dprint("' Read st="); dprint_hex(s);
+        dprint(" got="); dprint_dec(read_size); dnl();
+        fp->Close(fp); root->Close(root);
+        return 0;
+    }
     fp->Close(fp);
     root->Close(root);
-    if (s || read_size < sz) return 0;
+    dprint("[rf] '"); dprint(path); dprint("' OK sz="); dprint_dec(sz); dnl();
     *out_size = sz;
     return buf;
+}
+
+/* 调试: 列出卷根目录的文件 (定位"找到的 FS 是谁")
+ * 目录 Read 返回 EFI_FILE_INFO: GUID(16) + FileSize(8) + LastAccess(16) + ModTime(16) + Attr(8) + Name(UTF-16)
+ */
+static void dump_root_dir(efi_simple_fs_t *fs) {
+    EFI_FILE_PROTOCOL *root = 0;
+    u64 s = fs->OpenVolume(fs, &root);
+    dprint("[dir] OpenVolume st="); dprint_hex(s);
+    dprint(" root="); dprint_hex((u64)(u64*)root); dnl();
+    if (s || !root) return;
+    u8 buf[1024];
+    for (int i = 0; i < 30; i++) {
+        u64 sz = sizeof(buf);
+        u64 rs = root->Read(root, &sz, buf);
+        if (rs || sz == 0) break;
+        u64 fsize = *(u64*)(buf + 16);
+        u16 *name = (u16*)(buf + 64);   /* 16+8+16+16+8 = 64 */
+        char nb[64];
+        int k = 0;
+        for (int j = 0; j < 30 && name[j]; j++) {
+            u16 c = name[j];
+            nb[k++] = (c >= 32 && c < 127) ? (char)c : '?';
+        }
+        nb[k] = 0;
+        dprint("[dir] "); dprint(nb); dprint(" size="); dprint_dec(fsize); dnl();
+    }
+    root->Close(root);
 }
 
 /* 找一个 SimpleFileSystemProtocol (通常通过 ImageHandle->DevicePath->OpenProtocol)
@@ -170,6 +212,15 @@ static efi_simple_fs_t *find_fs_with_kernel(u8 **out_file_buf, u64 *out_file_siz
                 return fs;
             }
         }
+    }
+    /* 所有路径都失败 => 列出每个 FS 的根目录, 定位挂载的卷到底是谁 */
+    dprintln("[loader] --- dump root dirs ---");
+    for (u64 i = 0; i < count; i++) {
+        efi_simple_fs_t *fs = 0;
+        s = hp(handles[i], fs_guid, (void**)&fs);
+        if (s || !fs) continue;
+        dprint("[loader] FS handle #"); dprint_dec(i); dnl();
+        dump_root_dir(fs);
     }
     fp(handles);
     return 0;
@@ -255,4 +306,95 @@ int loader_load_kernel(u64 *out_entry_virt,
     dprint("[loader] kernel phys: "); dprint_hex(p_start);
     dprint(" - "); dprint_hex(p_end); dnl();
     return 0;
+}
+
+/* ============================================================
+ * GRND Bootloader: initramfs 加载
+ * 复用上面的 FS 枚举逻辑, 从启动设备读 /boot/initramfs.tar
+ * 直接落到 load_phys (内核镜像之后的物理地址), 不占用临时缓冲
+ * ============================================================ */
+int loader_load_initramfs(u64 load_phys, u64 max_size, u64 *out_size) {
+    u64 *bs = bs_table();
+    locate_handle_buf_fn lhb = (locate_handle_buf_fn)bs[BS_OFFSET_LOCATE_HANDLE_BUF/8];
+    handle_proto_fn hp = (handle_proto_fn)bs[BS_OFFSET_HANDLE_PROTOCOL/8];
+    free_pool_fn fp = (free_pool_fn)bs[BS_OFFSET_FREE_POOL/8];
+
+    static u8 fs_guid[16] = { EFI_SIMPLE_FS_GUID_BYTES };
+    u64 count = 0;
+    u64 *handles = 0;
+    u64 s = lhb(/*ByProtocol*/2, fs_guid, 0, &count, &handles);
+    if (s || !handles) {
+        dprintln("[loader] ERR: no filesystem handle");
+        return 1;
+    }
+
+    static const char *paths[] = {
+        "\\EFI\\BOOT\\initramfs.tar",
+        "\\boot\\initramfs.tar",
+        "\\initramfs.tar",
+        0
+    };
+
+    for (u64 i = 0; i < count; i++) {
+        efi_simple_fs_t *fs = 0;
+        s = hp(handles[i], fs_guid, (void**)&fs);
+        if (s || !fs) continue;
+        for (int p = 0; paths[p]; p++) {
+            u64 sz = 0;
+            u8 *tmp = read_file_via_fs(fs, paths[p], &sz);
+            if (tmp && sz) {
+                if (sz > max_size) {
+                    dprint("[loader] ERR: initramfs too big: "); dprint_dec(sz); dnl();
+                    fp(handles);
+                    return 3;
+                }
+                /* read_file_via_fs 读到临时缓冲 0x2000000, 这里拷到落位地址 */
+                bl_memcpy((u8*)load_phys, tmp, sz);
+                *out_size = sz;
+                dprint("[loader] OK: initramfs at "); dprint_hex(load_phys);
+                dprint(" size="); dprint_dec(sz); dnl();
+                fp(handles);
+                return 0;
+            }
+        }
+    }
+    fp(handles);
+    dprintln("[loader] ERR: initramfs.tar not found on any volume");
+    return 2;
+}
+
+/* ============================================================
+ * GRND Bootloader: 任意启动设备文件原地读取 (8.22 开机动画)
+ * 枚举所有 SimpleFileSystem, 找含 path 的卷, 整文件单次 Read
+ * 到 0x2000000 临时缓冲 (原地, 调用方只读; 与 kernel/initramfs
+ * 顺序复用同一缓冲, 动画播完才加载内核, 无冲突)。
+ * 返回 0=成功; 1=无 FS; 2=所有卷都找不到该文件
+ * ============================================================ */
+int loader_read_file_inplace(const char *path, u8 **out_buf, u64 *out_size) {
+    u64 *bs = bs_table();
+    locate_handle_buf_fn lhb = (locate_handle_buf_fn)bs[BS_OFFSET_LOCATE_HANDLE_BUF/8];
+    handle_proto_fn hp = (handle_proto_fn)bs[BS_OFFSET_HANDLE_PROTOCOL/8];
+    free_pool_fn fp = (free_pool_fn)bs[BS_OFFSET_FREE_POOL/8];
+
+    static u8 fs_guid[16] = { EFI_SIMPLE_FS_GUID_BYTES };
+    u64 count = 0;
+    u64 *handles = 0;
+    u64 s = lhb(/*ByProtocol*/2, fs_guid, 0, &count, &handles);
+    if (s || !handles) return 1;
+
+    for (u64 i = 0; i < count; i++) {
+        efi_simple_fs_t *fs = 0;
+        s = hp(handles[i], fs_guid, (void**)&fs);
+        if (s || !fs) continue;
+        u64 sz = 0;
+        u8 *buf = read_file_via_fs(fs, path, &sz);
+        if (buf && sz) {
+            if (out_buf) *out_buf = buf;
+            if (out_size) *out_size = sz;
+            fp(handles);
+            return 0;
+        }
+    }
+    fp(handles);
+    return 2;
 }

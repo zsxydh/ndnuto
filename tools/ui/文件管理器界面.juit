@@ -1,0 +1,5 @@
+win|w=700|h=640|title=NDNUTO 文件管理器
+button|id=上级按钮|x=12|y=0|w=120|h=32|text=返回上一级|color=3450D8
+label|id=路径标签|x=150|y=0|text=[根目录]
+label|id=状态标签|x=12|y=42|text=单击选中，双击打开文件
+scroll|id=列表滚动条|y=69|h=336|vmax=0

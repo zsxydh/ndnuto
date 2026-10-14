@@ -1,0 +1,4 @@
+win|w=380|h=480|title=NDNUTO 任务管理器
+label|id=列表标签|x=12|y=0|text=进程列表 (点行选中, 右键弹菜单):
+button|id=终止按钮|x=12|y=42|w=170|h=32|text=结束选中进程|color=3450D8
+button|id=刷新按钮|x=194|y=42|w=170|h=32|text=刷新列表|color=3450D8

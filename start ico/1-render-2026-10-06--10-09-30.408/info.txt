@@ -1,0 +1,12 @@
+Rendering of "D:/Users/zhangky/Desktop/1.casc"
+
+FPS: 30
+FPS factor: 1
+Time factor: 1
+Is key mode: 0
+First original frame: 0
+Last original frame: 100
+First frame: 0
+Last frame: 100
+Resolution: 1920 x 1080
+Number of samples: 4

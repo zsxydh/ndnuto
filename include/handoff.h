@@ -47,8 +47,12 @@ typedef struct {
     /* RSDP (ACPI) */
     u64 rsdp_addr;
 
+    /* initramfs (初始根文件系统 tar 包) */
+    u64 initramfs_phys;   /* 物理地址 (落位在内核镜像之后) */
+    u64 initramfs_size;   /* 字节数, 0 表示无 */
+
     /* 保留字段 */
-    u64 reserved[8];
+    u64 reserved[6];
 } handoff_t;
 #pragma pack(pop)
 

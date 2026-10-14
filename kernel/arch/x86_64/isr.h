@@ -28,6 +28,14 @@ extern void isr24(void);  extern void isr25(void); extern void isr26(void);
 extern void isr27(void);  extern void isr28(void); extern void isr29(void);
 extern void isr30(void);  extern void isr31(void);
 
+/* IRQ 0-15 stub (向量 32-47, 阶段 3 输入子系统) */
+extern void isr32(void);  extern void isr33(void); extern void isr34(void);
+extern void isr35(void);  extern void isr36(void); extern void isr37(void);
+extern void isr38(void);  extern void isr39(void); extern void isr40(void);
+extern void isr41(void);  extern void isr42(void); extern void isr43(void);
+extern void isr44(void);  extern void isr45(void); extern void isr46(void);
+extern void isr47(void);
+
 /* C 端分发函数 */
 void isr_handler(isr_frame_t *frame);
 void isr_init(void);

@@ -1,0 +1,3 @@
+你好，GRND！这是 initramfs 里的测试文件。
+阶段一：UEFI 启动、Bootloader 接管、内核挂载 Ramfs 验证通过。
+后续将由 qithon 虚拟机在此根文件系统上运行应用。

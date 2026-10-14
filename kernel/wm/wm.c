@@ -1,0 +1,1378 @@
+/* ============================================================
+ * GRND Kernel - 窗口管理器 (WM)  [阶段 4]
+ *
+ * 雏形窗口管理器: 窗口(标题栏+客户区) + 标签/按钮控件 + 鼠标事件分发。
+ * - 渲染: fb 绘制原语 (矩形/文字/保存恢复)
+ * - 事件: 鼠标坐标/按键来自 ps2 全局量, WM 每帧检测点击/拖动
+ * - 拖动: 按住标题栏拖动整窗口 (保存/恢复背景)
+ * - 按钮: 左键按下高亮, 松开在按钮内则触发回调
+ * ============================================================ */
+#include "wm.h"
+#include "../fb/fb.h"
+#include "../fb/font.h"   /* 阶段 7: 矢量字体渲染 */
+#include "../drivers/ps2.h"
+#include "../drivers/virtio_gpu.h"  /* 8.21: 硬件光标 (激活时跳过软件光标) */
+#include "../proc/proc.h"  /* 阶段 8: proc_tick_total (状态栏时钟) */
+#include "../lib/print.h"
+#include "../lib/string.h"
+
+static wm_window_t g_windows[WM_MAX_WINDOWS];
+static int g_win_count = 0;
+static wm_window_t *g_active = 0;   /* 活动窗口 (鼠标交互目标) */
+
+/* ---- 阶段 8.8: .jui 图片控件像素池 (循环分配, ≤128×128×4=64KB/槽) ---- */
+#define WM_IMG_SLOTS 16
+#define WM_IMG_BYTES (64 * 1024)
+static u32 g_imgpool[WM_IMG_SLOTS][WM_IMG_BYTES / 4];
+static int g_img_next = 0;
+static int g_focus_input = -1;   /* 焦点输入框 (全局 1 基控件号, -1=无) */
+static int g_default_px = WM_DEFAULT_PX;  /* 阶段 8.8: 全局默认字号 (设置应用改) */
+
+/* 阶段 8.8: 控件字号用 g_default_px; 旧代码 `px ? px : WM_DEFAULT_PX` 改为
+ * `px ? px : DEF_PX`, 使设置应用改字号后新控件自动用新值 */
+#define DEF_PX (g_default_px ? g_default_px : WM_DEFAULT_PX)
+
+void wm_set_default_px(int px) {
+    if (px >= 12 && px <= 48) { g_default_px = px; wm_mark_dirty(); }
+}
+int wm_get_default_px(void) { return g_default_px; }
+
+void wm_set_layer(int win_idx, int layer) {
+    if (win_idx < 0 || win_idx >= g_win_count) return;
+    g_windows[win_idx].layer = layer;
+    wm_mark_dirty();
+}
+
+/* 阶段 8.2: z 序表 —— g_z[0]=最顶, g_z[g_zn-1]=最底, 存窗口槽索引。
+ * 渲染从底到顶画, 命中从顶到底找; 点击命中的窗口提升到顶。
+ * 与槽索引解耦: 控件全局编号仍用槽号, 提升不改编号。 */
+static int g_z[WM_MAX_WINDOWS];
+static int g_zn = 0;
+static void z_push(int idx) {
+    /* 阶段 8.8: layer 1(壁纸) 和 layer 2(图标) 不参与 z 竞争 */
+    if (g_windows[idx].layer != 0) return;
+    int w = 0;
+    for (int i = 0; i < g_zn; i++) if (g_z[i] != idx) g_z[w++] = g_z[i];
+    for (int i = w; i > 0; i--) g_z[i] = g_z[i - 1];
+    g_z[0] = idx;
+    g_zn = w + 1;
+}
+static void z_drop(int idx) {
+    int w = 0;
+    for (int i = 0; i < g_zn; i++) if (g_z[i] != idx) g_z[w++] = g_z[i];
+    g_zn = w;
+}
+
+/* ---- 阶段 6: syscall 支撑 ---- */
+static int g_dirty = 1;             /* 需要重绘 (含鼠标) */
+static int g_click_ctrl = 0;        /* 点击锁存: 控件 1 基编号, 0=无 */
+
+/* ---- 阶段 8.1: 右键 / 空白点击事件锁存 (wm_sys_poll 报 -2/-3) ---- */
+static int g_ev_kind = 0;           /* 待报事件: 2=右键 3=空白点击; 信息不清, 下次覆盖 */
+static int g_ev_win = 0;           /* 命中窗口 0 基 (-1=无) */
+static int g_ev_x = 0, g_ev_y = 0; /* 按下时坐标 */
+static int g_press_empty = 0;       /* 左键按下落在无按钮处 (松开报 -3) */
+
+/* 阶段 8.2: 选中控件 (单击选中高亮, 1 基全局编号, 0=无) */
+static int g_sel_ctrl = 0;
+
+/* 颜色方案 (0xRRGGBB) */
+#define C_TITLEBAR    0x1A5276
+#define C_TITLEBAR_ON 0x2874A6    /* 活动/选中标题栏 */
+#define C_WIN_BG      0xF0F0F0
+#define C_WIN_BORDER  0x666666
+#define C_TEXT        0x333333
+#define C_TEXT_INV    0xFFFFFF
+#define C_BTN_BG      0xE0E0E0
+#define C_BTN_HOVER   0xB0D4F0
+#define C_BTN_CLICK   0x7090C0
+
+#define WM_TASKBAR_H 40   /* 阶段 8.5: 底部任务栏高度 (8.11 起多处引用, 提前定义) */
+
+void wm_init(void) {
+    kmemset(g_windows, 0, sizeof(g_windows));
+    g_win_count = 0;
+    g_active = 0;
+    g_zn = 0;
+    g_sel_ctrl = 0;
+}
+
+wm_window_t *wm_create_window(const char *title, int w, int h) {
+    int idx = wm_alloc_slot();
+    if (idx < 0) return 0;
+    if (idx >= g_win_count) g_win_count = idx + 1;
+    wm_window_t *win = &g_windows[idx];
+    kmemset(win, 0, sizeof(*win));
+    win->title = title;
+    win->w = w;
+    win->h = h;
+    /* 无框窗口: 空标题 (SYS_win_create 传 "") -> 桌面背景等 */
+    win->plain = (title && title[0] == 0);
+    win->bg_color = C_WIN_BG;
+    /* 居中; 全屏尺寸不再被 10px 边距钳位 (桌面背景需铺满) */
+    win->x = (fb_width() - w) / 2;
+    win->y = (fb_height() - h) / 2;
+    if (w < fb_width())  { if (win->x < 10) win->x = 10; }
+    else win->x = 0;
+    if (h < fb_height()) { if (win->y < 10) win->y = 10; }
+    else win->y = 0;
+    win->visible = 1;
+    win->resizable = 1;   /* 8.17: 默认可拉伸 (设置应用等设 0 禁用) */
+    z_push(idx);   /* 阶段 8.2: 新窗口默认置顶 (菜单弹出在最上) */
+    return win;
+}
+
+/* 预定下一个窗口槽 (阶段 8): 优先复用属主已退出的废弃槽 */
+int wm_alloc_slot(void) {
+    for (int i = 0; i < g_win_count; i++)
+        if (g_windows[i].dead) return i;
+    if (g_win_count < WM_MAX_WINDOWS) return g_win_count;
+    return -1;
+}
+
+wm_ctrl_t *wm_add_label(wm_window_t *win, int x, int y, const char *text, int px) {
+    if (win->ctrl_count >= WM_MAX_CTRLS) return 0;
+    wm_ctrl_t *c = &win->ctrls[win->ctrl_count++];
+    kmemset(c, 0, sizeof(*c));
+    c->type = WM_CTRL_LABEL;
+    c->x = x; c->y = y;
+    c->px = px ? px : DEF_PX;
+    /* 宽度不在此算 (font_text_width_sz 要读字体数据, 用户 CR3 下未映射);
+      * label 宽度仅渲染时用, 不参与命中测试, 留 0 即可。高度用行高(纯算术, 安全)。n     */
+    c->w = 0;
+    c->h = font_line_height(c->px);
+    c->text = text;
+    return c;
+}
+
+wm_ctrl_t *wm_add_button(wm_window_t *win, int x, int y, int w, int h,
+                          const char *text, void (*on_click)(wm_ctrl_t *), int px) {
+    if (win->ctrl_count >= WM_MAX_CTRLS) return 0;
+    wm_ctrl_t *c = &win->ctrls[win->ctrl_count++];
+    kmemset(c, 0, sizeof(*c));
+    c->type = WM_CTRL_BUTTON;
+    c->x = x; c->y = y; c->w = w; c->h = h;
+    c->px = px ? px : DEF_PX;
+    c->text = text;
+    c->on_click = on_click;
+    return c;
+}
+
+/* 阶段 8.2: 菜单项 (无边框/左对齐/按下高亮, 右键菜单用) */
+wm_ctrl_t *wm_add_menuitem(wm_window_t *win, int x, int y, int w,
+                           const char *text, int px) {
+    if (win->ctrl_count >= WM_MAX_CTRLS) return 0;
+    wm_ctrl_t *c = &win->ctrls[win->ctrl_count++];
+    kmemset(c, 0, sizeof(*c));
+    c->type = WM_CTRL_MENU;
+    c->x = x; c->y = y; c->w = w; c->h = 30;
+    c->px = px ? px : DEF_PX;
+    c->text = text;
+    return c;
+}
+
+/* 阶段 8.2: 桌面图标 (色块缩略图 44×44 + 下方文字, 命中含文字区) */
+wm_ctrl_t *wm_add_icon(wm_window_t *win, int x, int y, u32 color,
+                       const char *text, int px) {
+    if (win->ctrl_count >= WM_MAX_CTRLS) return 0;
+    wm_ctrl_t *c = &win->ctrls[win->ctrl_count++];
+    kmemset(c, 0, sizeof(*c));
+    c->type = WM_CTRL_ICON;
+    c->x = x; c->y = y; c->w = 48; c->h = 50 + font_line_height(px ? px : DEF_PX);
+    c->px = px ? px : DEF_PX;
+    c->color = color;
+    c->text = text;
+    return c;
+}
+
+/* ---- 阶段 8.8: .jui 控件 ---- */
+wm_ctrl_t *wm_add_input(wm_window_t *win, int x, int y, int w, int h,
+                        const char *text, int px) {
+    if (win->ctrl_count >= WM_MAX_CTRLS) return 0;
+    wm_ctrl_t *c = &win->ctrls[win->ctrl_count++];
+    kmemset(c, 0, sizeof(*c));
+    c->type = WM_CTRL_INPUT;
+    c->x = x; c->y = y; c->w = w; c->h = h;
+    c->px = px ? px : DEF_PX;
+    c->text = text;
+    return c;
+}
+
+wm_ctrl_t *wm_add_image(wm_window_t *win, int x, int y, int w, int h,
+                        const u32 *rgba, int iw, int ih, int px) {
+    if (win->ctrl_count >= WM_MAX_CTRLS) return 0;
+    if (iw * ih * 4 > WM_IMG_BYTES) return 0;
+    wm_ctrl_t *c = &win->ctrls[win->ctrl_count++];
+    kmemset(c, 0, sizeof(*c));
+    c->type = WM_CTRL_IMAGE;
+    c->x = x; c->y = y; c->w = w; c->h = h;
+    c->px = px ? px : DEF_PX;
+    c->img_slot = g_img_next;
+    c->img_w = iw; c->img_h = ih;
+    g_img_next = (g_img_next + 1) % WM_IMG_SLOTS;
+    if (rgba) kmemcpy(g_imgpool[c->img_slot], rgba, (u64)iw * ih * 4);
+    return c;
+}
+
+/* ---- 8.15: 垂直滚动条 ---- */
+wm_ctrl_t *wm_add_vscroll(wm_window_t *win, int y, int h, int vmax) {
+    if (win->ctrl_count >= WM_MAX_CTRLS) return 0;
+    wm_ctrl_t *c = &win->ctrls[win->ctrl_count++];
+    kmemset(c, 0, sizeof(*c));
+    c->type = WM_CTRL_VSCROLL;
+    c->x = win->w - 24;   /* 自动贴窗口右缘 (窗口宽 700 -> x=676) */
+    c->y = y;
+    c->w = 16;
+    c->h = h < 32 ? 32 : h;
+    c->vmax = vmax < 0 ? 0 : vmax;
+    c->value = 0;
+    return c;
+}
+
+int wm_vscroll_get(int ctrl_id) {
+    if (ctrl_id < 1) return -1;
+    int wi = (ctrl_id - 1) / WM_MAX_CTRLS;
+    int ci = (ctrl_id - 1) % WM_MAX_CTRLS;
+    if (wi >= WM_MAX_WINDOWS) return -1;
+    wm_window_t *win = &g_windows[wi];
+    if (win->ctrl_count <= ci) return -1;
+    wm_ctrl_t *c = &win->ctrls[ci];
+    if (c->type != WM_CTRL_VSCROLL) return -1;
+    return c->value;
+}
+
+void wm_vscroll_set(int ctrl_id, int vmax) {
+    if (ctrl_id < 1) return;
+    int wi = (ctrl_id - 1) / WM_MAX_CTRLS;
+    int ci = (ctrl_id - 1) % WM_MAX_CTRLS;
+    if (wi >= WM_MAX_WINDOWS) return;
+    wm_window_t *win = &g_windows[wi];
+    if (win->ctrl_count <= ci) return;
+    wm_ctrl_t *c = &win->ctrls[ci];
+    if (c->type != WM_CTRL_VSCROLL) return;
+    c->vmax = vmax < 0 ? 0 : vmax;
+    if (c->value > c->vmax) c->value = c->vmax;
+    wm_mark_dirty();
+}
+
+void wm_vscroll_pos(int ctrl_id, int value) {
+    if (ctrl_id < 1) return;
+    int wi = (ctrl_id - 1) / WM_MAX_CTRLS;
+    int ci = (ctrl_id - 1) % WM_MAX_CTRLS;
+    if (wi >= WM_MAX_WINDOWS) return;
+    wm_window_t *win = &g_windows[wi];
+    if (win->ctrl_count <= ci) return;
+    wm_ctrl_t *c = &win->ctrls[ci];
+    if (c->type != WM_CTRL_VSCROLL) return;
+    if (value < 0) value = 0;
+    if (value > c->vmax) value = c->vmax;
+    c->value = value;
+    wm_mark_dirty();
+}
+
+/* 8.17: 设窗口可拉伸 (1=开; 0=禁 —— 无最大化键/右键菜单项/右下角缩放/边缘双向箭头) */
+void wm_set_resizable(int win_idx, int on) {
+    if (win_idx < 0 || win_idx >= g_win_count) return;
+    wm_window_t *w = &g_windows[win_idx];
+    w->resizable = on ? 1 : 0;
+    /* 8.17: 禁拉时已最大化的窗口还原 (不可拉伸的窗口不应处于最大化状态) */
+    if (!on && w->maximized) wm_restore(w);
+    wm_mark_dirty();
+}
+
+void wm_set_focus_input(int ctrl_id) {
+    g_focus_input = ctrl_id;
+    wm_mark_dirty();
+}
+int wm_get_focus_input(void) { return g_focus_input; }
+
+const char *wm_ctrl_text(int ctrl_id) {
+    int wi = (ctrl_id - 1) / WM_MAX_CTRLS;
+    int ci = (ctrl_id - 1) % WM_MAX_CTRLS;
+    if (ctrl_id < 1 || wi >= WM_MAX_WINDOWS || ci >= WM_MAX_CTRLS) return 0;
+    wm_window_t *win = &g_windows[wi];
+    if (win->ctrl_count <= ci || win->dead) return 0;
+    return win->ctrls[ci].text;
+}
+
+/* 焦点输入框吃键盘: wm_sys_poll 每帧调用。
+ * 字符追加/退格删尾 (只吃属主 pid 的); 不吃的 push_back 还给用户态 取按键。
+ * 返回 1=文本有更新需重绘。 */
+int wm_poll_key_input(long pid) {
+    int updated = 0;
+    if (g_focus_input < 1) return 0;
+    int wi = (g_focus_input - 1) / WM_MAX_CTRLS;
+    int ci = (g_focus_input - 1) % WM_MAX_CTRLS;
+    if (wi >= WM_MAX_WINDOWS || ci >= WM_MAX_CTRLS) return 0;
+    wm_window_t *win = &g_windows[wi];
+    if (win->dead || !win->visible || win->ctrl_count <= ci) return 0;
+    if (win->owner_pid != pid) return 0;          /* 只吃属主的键 */
+    wm_ctrl_t *c = &win->ctrls[ci];
+    if (c->type != WM_CTRL_INPUT) return 0;
+    ps2_event_t ev;
+    while (ps2_pop_event(&ev)) {
+        int eaten = 0;
+        if (ev.type == PS2_EV_CHAR && ev.ch >= 32 && ev.ch < 127) {
+            int len = (int)kstrlen(c->text);
+            if (len < 120) {
+                char *t = (char *)c->text;      /* 文本指向内核窗口文本池 */
+                t[len] = ev.ch; t[len + 1] = 0;
+                eaten = 1; updated = 1;
+            }
+        } else if (ev.type == PS2_EV_KEY && ev.key == PS2_KEY_BACKSPACE) {
+            int len = (int)kstrlen(c->text);
+            if (len > 0) {
+                char *t = (char *)c->text;
+                t[len - 1] = 0;
+                eaten = 1; updated = 1;
+            }
+        }
+        if (!eaten) { ps2_push_back(&ev); break; }
+    }
+    if (updated) wm_mark_dirty();
+    return updated;
+}
+
+/* 可点击控件 (命中/锁存均适用) */
+static int is_clickable(wm_ctrl_t *c) {
+    return c->type == WM_CTRL_BUTTON || c->type == WM_CTRL_MENU ||
+           c->type == WM_CTRL_ICON || c->type == WM_CTRL_VSCROLL;
+}
+
+/* 客户区起始 Y (标题栏下方; 无框窗口=窗口顶部) */
+static int client_y(wm_window_t *win) {
+    return win->plain ? win->y : win->y + WM_TITLE_H;
+}
+
+/* 阶段 6: 调整窗口尺寸 (重新居中 + 标记重绘) */
+void wm_resize(wm_window_t *win, int w, int h) {
+    if (!win || w < 50 || h < 50) return;
+    /* 8.16: 幂等 —— 同尺寸直接返回。.jui 的 win 行每次 连接界面/重新加载
+     * 都会重设尺寸, 不幂等则用户拖动窗口后一刷新列表就跳回居中 */
+    if (win->w == w && win->h == h) return;
+    win->w = w;
+    win->h = h;
+    win->x = (fb_width() - w) / 2;
+    win->y = (fb_height() - h) / 2;
+    if (w < fb_width())  { if (win->x < 10) win->x = 10; }
+    else win->x = 0;
+    if (h < fb_height()) { if (win->y < 10) win->y = 10; }
+    else win->y = 0;
+    wm_mark_dirty();
+}
+
+/* 点在窗口范围内? */
+static int hit_win(wm_window_t *win, int mx, int my) {
+    return mx >= win->x && mx < win->x + win->w &&
+           my >= win->y && my < win->y + win->h;
+}
+/* 点在标题栏? */
+static int hit_titlebar(wm_window_t *win, int mx, int my) {
+    return mx >= win->x && mx < win->x + win->w &&
+           my >= win->y && my < win->y + WM_TITLE_H;
+}
+
+/* 阶段 8.5: 标题栏右上角三键区 (— □ ✕), 从右往左各 28px 宽 */
+#define WM_BTN_W 28
+#define WM_BTN_H (WM_TITLE_H - 8)
+static int btn_close_x(wm_window_t *w) { return w->x + w->w - WM_BTN_W - 4; }
+static int btn_max_x(wm_window_t *w)   { return w->x + w->w - WM_BTN_W * 2 - 4; }
+/* 8.17: 不可拉伸窗口无最大化键 —— 最小化键贴右 (关闭键左侧) */
+static int btn_min_x(wm_window_t *w) {
+    return w->x + w->w - WM_BTN_W * (w->resizable ? 3 : 2) - 4;
+}
+static int btn_y(wm_window_t *w)       { return w->y + 4; }
+static int hit_btn_close(wm_window_t *w, int mx, int my) {
+    return mx >= btn_close_x(w) && mx < btn_close_x(w) + WM_BTN_W &&
+           my >= btn_y(w) && my < btn_y(w) + WM_BTN_H;
+}
+static int hit_btn_max(wm_window_t *w, int mx, int my) {
+    return mx >= btn_max_x(w) && mx < btn_max_x(w) + WM_BTN_W &&
+           my >= btn_y(w) && my < btn_y(w) + WM_BTN_H;
+}
+static int hit_btn_min(wm_window_t *w, int mx, int my) {
+    return mx >= btn_min_x(w) && mx < btn_min_x(w) + WM_BTN_W &&
+           my >= btn_y(w) && my < btn_y(w) + WM_BTN_H;
+}
+/* 点在控件? (控件坐标是客户区相对) */
+static int hit_ctrl(wm_ctrl_t *c, int mx, int my) {
+    return mx >= c->x && mx < c->x + c->w &&
+           my >= c->y && my < c->y + c->h;
+}
+
+/* ---- 阶段 8.11: 内核系统菜单 (全局窗口右键) ----
+ * 用户要求: 桌面/任务栏/窗口右键全部可用。应用窗口的标题栏右键由内核
+ * 直接弹系统菜单 (最大化/最小化/关闭), 不依赖各应用自己绑右键 ——
+ * 任何窗口 (含未绑右键的应用) 右键都有响应, Windows 习惯。 */
+#define SYSMENU_W   150
+#define SYSMENU_IH  30
+/* 8.17: sysmenu 项数随目标窗口 resizable 变 —— 不可拉伸窗口只 最小化/关闭 */
+static int sysmenu_n(wm_window_t *w) { return w->resizable ? 3 : 2; }
+static int g_sysm_win = -1;        /* 目标窗口索引; -1 = 菜单关闭 */
+static int g_sysm_x = 0, g_sysm_y = 0;
+
+static void sysmenu_close(void) {
+    if (g_sysm_win >= 0) { g_sysm_win = -1; wm_mark_dirty(); }
+}
+static void sysmenu_open(int widx, int mx, int my) {
+    g_sysm_win = widx;
+    g_sysm_x = mx;
+    if (g_sysm_x > fb_width() - SYSMENU_W) g_sysm_x = fb_width() - SYSMENU_W;
+    if (g_sysm_x < 0) g_sysm_x = 0;
+    g_sysm_y = my;
+    int n = sysmenu_n(&g_windows[widx]);
+    if (g_sysm_y > fb_height() - WM_TASKBAR_H - n * SYSMENU_IH - 8)
+        g_sysm_y = fb_height() - WM_TASKBAR_H - n * SYSMENU_IH - 8;
+    if (g_sysm_y < 0) g_sysm_y = 0;
+    wm_mark_dirty();
+}
+static const char *sysmenu_label(int i, wm_window_t *w) {
+    if (!w->resizable) {   /* 0=最小化 1=关闭 (无“最大化/还原”) */
+        if (i == 0) return "最小化";
+        return "关闭";
+    }
+    if (i == 0) return w->maximized ? "还原" : "最大化";
+    if (i == 1) return "最小化";
+    return "关闭";
+}
+static void sysmenu_pick(int item) {
+    wm_window_t *w = &g_windows[g_sysm_win];
+    if (!w->resizable) {   /* 0=最小化 1=关闭 */
+        if (item == 0) wm_minimize(w);
+        else wm_close_window(w);
+    } else {
+        if (item == 0) { if (w->maximized) wm_restore(w); else wm_maximize(w); }
+        else if (item == 1) wm_minimize(w);
+        else wm_close_window(w);
+    }
+    g_sysm_win = -1;
+    wm_mark_dirty();
+}
+/* 画系统菜单 (wm_sys_poll 渲染路径调用, 在任务栏之后 = 永远最顶) */
+static void wm_draw_sysmenu(void) {
+    if (g_sysm_win < 0) return;
+    wm_window_t *w = &g_windows[g_sysm_win];
+    if (w->dead || !w->visible) { g_sysm_win = -1; return; }
+    int n = sysmenu_n(w);
+    int mw = SYSMENU_W, mh = n * SYSMENU_IH + 8;
+    fb_draw_rect(g_sysm_x, g_sysm_y, mw, mh, 0xF4F4F4);
+    fb_draw_rect(g_sysm_x, g_sysm_y, mw, 1, 0x888888);
+    fb_draw_rect(g_sysm_x, g_sysm_y + mh - 1, mw, 1, 0x888888);
+    fb_draw_rect(g_sysm_x, g_sysm_y, 1, mh, 0x888888);
+    fb_draw_rect(g_sysm_x + mw - 1, g_sysm_y, 1, mh, 0x888888);
+    int mx = g_mouse_x, my = g_mouse_y;
+    for (int i = 0; i < n; i++) {
+        int iy = g_sysm_y + 4 + i * SYSMENU_IH;
+        int hov = (mx >= g_sysm_x && mx < g_sysm_x + mw &&
+                   my >= iy && my < iy + SYSMENU_IH);
+        if (hov) fb_draw_rect(g_sysm_x + 2, iy, mw - 4, SYSMENU_IH, 0x3377CC);
+        font_draw_text_sz(g_sysm_x + 12, iy + (SYSMENU_IH - font_line_height(16)) / 2,
+                          sysmenu_label(i, w), hov ? 0xFFFFFF : 0x333333,
+                          hov ? 0x3377CC : FB_TRANSPARENT, 16);
+    }
+}
+
+/* ---- 阶段 8.15: 开始菜单 (任务栏 NDNUTO 徽标点击弹出, 内核直接 spawn) ----
+ * 用户反馈"徽标摁不了的, 点不了的" —— 原来徽标只是画的装饰矩形, 无命中判定。
+ * 复用 sysmenu 的浮窗/拾取模式; 菜单项 = 固定应用列表, 点击 proc_spawn_app
+ * (内核态安全 spawn, 内部切 CR3)。渲染在 sysmenu 之后 = 永远最顶。 */
+#define STARTMENU_W   170
+#define STARTMENU_IH  30
+#define STARTMENU_N   6
+static const char *g_start_apps[STARTMENU_N] = {
+    "文件管理器", "文件查看器", "记事本", "终端", "任务管理器", "设置",
+};
+static const char *g_start_qbc[STARTMENU_N] = {
+    "/apps/文件管理器.qbc", "/apps/文件查看器.qbc", "/apps/记事本.qbc",
+    "/apps/终端.qbc", "/apps/任务管理器.qbc", "/apps/设置.qbc",
+};
+static int g_start_open = 0;   /* 开始菜单开/关 */
+static int g_start_x = 4, g_start_y = 0;
+
+static void startmenu_close(void) {
+    if (g_start_open) { g_start_open = 0; wm_mark_dirty(); }
+}
+static void startmenu_open(void) {
+    g_start_open = 1;
+    int mh = STARTMENU_N * STARTMENU_IH + 8;
+    g_start_x = 4;   /* 固定左下角 (徽标正上方, Windows 开始菜单习惯) */
+    g_start_y = fb_height() - WM_TASKBAR_H - mh;
+    if (g_start_y < 0) g_start_y = 0;
+    sysmenu_close();   /* 两个浮层不共存 */
+    wm_mark_dirty();
+}
+/* 点击菜单区 (坐标已知在菜单内): 按项 spawn 应用 */
+static void startmenu_pick(int my) {
+    int item = (my - g_start_y - 4) / STARTMENU_IH;
+    if (item < 0) item = 0;
+    if (item >= STARTMENU_N) item = STARTMENU_N - 1;
+    g_start_open = 0;
+    wm_mark_dirty();
+    printk("[wm] 开始菜单: 启动 %s\n", g_start_apps[item]);
+    proc_spawn_app(g_start_qbc[item]);
+}
+/* 画开始菜单 (渲染管线最后, 在 sysmenu 之后) */
+static void wm_draw_startmenu(void) {
+    if (!g_start_open) return;
+    int mw = STARTMENU_W, mh = STARTMENU_N * STARTMENU_IH + 8;
+    fb_draw_rect(g_start_x, g_start_y, mw, mh, 0xF4F4F4);
+    fb_draw_rect(g_start_x, g_start_y, mw, 1, 0x888888);
+    fb_draw_rect(g_start_x, g_start_y + mh - 1, mw, 1, 0x888888);
+    fb_draw_rect(g_start_x, g_start_y, 1, mh, 0x888888);
+    fb_draw_rect(g_start_x + mw - 1, g_start_y, 1, mh, 0x888888);
+    int mx = g_mouse_x, my = g_mouse_y;
+    for (int i = 0; i < STARTMENU_N; i++) {
+        int iy = g_start_y + 4 + i * STARTMENU_IH;
+        int hov = (mx >= g_start_x && mx < g_start_x + mw &&
+                   my >= iy && my < iy + STARTMENU_IH);
+        if (hov) fb_draw_rect(g_start_x + 2, iy, mw - 4, STARTMENU_IH, 0x3377CC);
+        font_draw_text_sz(g_start_x + 14, iy + (STARTMENU_IH - font_line_height(16)) / 2,
+                          g_start_apps[i], hov ? 0xFFFFFF : 0x333333,
+                          hov ? 0x3377CC : FB_TRANSPARENT, 16);
+    }
+}
+
+/* 阶段 8.14: 鼠标是否悬停在控件内 (SYS_ctrl_hover -> 检测按钮语法)
+ * ctrl_id 是 qithon 全局控件号 (1 基: win_idx*16+ctrl+1)。
+ * 客户区相对坐标转屏幕: 加窗口偏移 + 标题栏 (plain 窗无标题栏) */
+int wm_ctrl_hover(int ctrl_id) {
+    if (ctrl_id < 1) return 0;
+    int widx = (ctrl_id - 1) / WM_MAX_CTRLS;
+    int cidx = (ctrl_id - 1) % WM_MAX_CTRLS;
+    if (widx < 0 || widx >= g_win_count) return 0;
+    wm_window_t *w = &g_windows[widx];
+    if (!w->visible || w->dead || w->minimized) return 0;
+    if (cidx < 0 || cidx >= w->ctrl_count) return 0;
+    wm_ctrl_t *c = &w->ctrls[cidx];
+    int off_y = w->plain ? 0 : WM_TITLE_H;
+    int lx = g_mouse_x - w->x;
+    int ly = g_mouse_y - w->y - off_y;
+    return (lx >= c->x && lx < c->x + c->w &&
+            ly >= c->y && ly < c->y + c->h) ? 1 : 0;
+}
+
+/* 8.17: 鼠标是否在某个可拉伸窗口的右下角缩放区 (18×18)。
+ * 在 wm_sys_poll 渲染管线决定光标形状用: 命中 → 双向箭头, 否则普通箭头。 */
+int wm_mouse_on_grip(void) {
+    for (int i = 0; i < g_win_count; i++) {
+        wm_window_t *w = &g_windows[i];
+        if (!w->visible || w->dead || w->minimized || w->plain) continue;
+        if (!w->resizable || w->maximized) continue;
+        if (g_mouse_x >= w->x + w->w - 18 && g_mouse_x < w->x + w->w &&
+            g_mouse_y >= w->y + w->h - 18 && g_mouse_y < w->y + w->h)
+            return 1;
+    }
+    return 0;
+}
+
+/* 阶段 8.11: 键盘焦点属主 —— z 序最顶窗口的属主 pid (无窗口返回 -1)。
+ * SYS_key_poll 用它路由键盘: 谁的窗口在最顶谁拿键 (终端/记事本并存不抢键) */
+long wm_key_focus_pid(void) {
+    for (int i = 0; i < g_zn; i++) {
+        int idx = g_z[i];
+        if (idx < 0 || idx >= g_win_count) continue;
+        wm_window_t *w = &g_windows[idx];
+        if (w->dead || !w->visible || w->minimized) continue;
+        return (long)w->owner_pid;
+    }
+    return -1;
+}
+
+/* 阶段 8.5: 任务栏命中检测 (定义在 draw_window 之后; 此处前向声明) */
+static int hit_taskbar(int mx, int my, int pressed);
+
+/* ---- 绘制 ---- */
+static void draw_window(wm_window_t *win) {
+    int title_px = 18;
+    int widx = (int)(win - g_windows);
+    /* 阶段 8.5: 最小化的窗口不渲染 (任务栏画其按钮) */
+    if (win->minimized) return;
+    if (win->plain) {
+        /* 阶段 8: 无框窗口 —— 整窗即客户区 (桌面背景), 无标题栏/边框 */
+        fb_draw_rect(win->x, win->y, win->w, win->h, win->bg_color);
+        /* 阶段 8.2: 小尺寸 plain (右键菜单浮层) 画 1px 边框看清边界;
+         * 全屏桌面背景不画 */
+        if (win->w != fb_width() || win->h != fb_height()) {
+            fb_draw_rect(win->x, win->y, win->w, 1, C_WIN_BORDER);
+            fb_draw_rect(win->x, win->y + win->h - 1, win->w, 1, C_WIN_BORDER);
+            fb_draw_rect(win->x, win->y, 1, win->h, C_WIN_BORDER);
+            fb_draw_rect(win->x + win->w - 1, win->y, 1, win->h, C_WIN_BORDER);
+        }
+    } else {
+    /* 标题栏 */
+    u32 tc = (win == g_active) ? C_TITLEBAR_ON : C_TITLEBAR;
+    fb_draw_rect(win->x, win->y, win->w, WM_TITLE_H, tc);
+    font_draw_text_sz(win->x + 8, win->y + (WM_TITLE_H - font_line_height(title_px)) / 2,
+                      win->title, C_TEXT_INV, FB_TRANSPARENT, title_px);
+
+    /* 阶段 8.11: 右上角三键 —— 用户要求改白色 (原红/黄/绿配色嫌丑)。
+     * 符号不再用字符, 改矢量绘制 (2px 线条), 白底浅灰边 + 深灰符号。
+     * 8.17: 不可拉伸窗口跳过最大化键 (bi=1), 只画 最小化+关闭 */
+    int by = btn_y(win), bh = WM_BTN_H;
+    int nbtn = win->resizable ? 3 : 2;
+    /* 白色按钮底 + 浅灰描边 */
+    for (int bi = 0; bi < nbtn; bi++) {
+        int bx = (bi == 0) ? btn_min_x(win) :
+                 (bi == nbtn - 1) ? btn_close_x(win) : btn_max_x(win);
+        fb_draw_rect(bx, by, WM_BTN_W, bh, 0xFFFFFF);
+        fb_draw_rect(bx, by, WM_BTN_W, 1, 0xB8C4CE);
+        fb_draw_rect(bx, by + bh - 1, WM_BTN_W, 1, 0xB8C4CE);
+        fb_draw_rect(bx, by, 1, bh, 0xB8C4CE);
+        fb_draw_rect(bx + WM_BTN_W - 1, by, 1, bh, 0xB8C4CE);
+    }
+    /* 符号 (深灰 0x404040, 居中, 矢量绘制):
+     * — 最小化: 底部横线 | □ 最大化: 方框 | 还原: 双方框 | ✕ 关闭: 斜叉 */
+    u32 gc = 0x404040;
+    {   /* — 最小化: 中线下方 2px 横线 */
+        int bx = btn_min_x(win), cx = bx + WM_BTN_W / 2, cy = by + bh / 2 + 3;
+        fb_draw_rect(cx - 6, cy, 12, 2, gc);
+    }
+    if (win->resizable) {   /* 8.17: 不可拉伸窗口不画最大化键符号 */
+        int bx = btn_max_x(win), cx = bx + WM_BTN_W / 2, cy = by + bh / 2;
+        if (win->maximized) {
+            /* 还原: 后小框 (右上偏移) + 前大框 */
+            fb_draw_rect(cx - 1, cy - 6, 8, 1, gc);
+            fb_draw_rect(cx - 1, cy - 6, 1, 6, gc);
+            fb_draw_rect(cx + 6, cy - 6, 1, 6, gc);
+            fb_draw_rect(cx + 6, cy, 1, 1, gc);
+            fb_draw_rect(cx - 5, cy - 2, 10, 1, gc);
+            fb_draw_rect(cx - 5, cy + 5, 10, 1, gc);
+            fb_draw_rect(cx - 5, cy - 2, 1, 8, gc);
+            fb_draw_rect(cx + 4, cy - 2, 1, 8, gc);
+        } else {
+            fb_draw_rect(cx - 6, cy - 6, 12, 1, gc);
+            fb_draw_rect(cx - 6, cy + 5, 12, 1, gc);
+            fb_draw_rect(cx - 6, cy - 6, 1, 12, gc);
+            fb_draw_rect(cx + 5, cy - 6, 1, 12, gc);
+        }
+    }   /* 8.17: 结束 if (resizable) */
+    {   /* ✕ 关闭: 2px 斜叉 (像素级画线) */
+        int bx = btn_close_x(win), cx = bx + WM_BTN_W / 2, cy = by + bh / 2;
+        for (int i = -5; i <= 4; i++) {
+            fb_put_pixel(cx + i, cy + i, gc);
+            fb_put_pixel(cx + i + 1, cy + i, gc);
+            fb_put_pixel(cx + i, cy - i, gc);
+            fb_put_pixel(cx + i + 1, cy - i, gc);
+        }
+    }
+
+    /* 客户区 */
+    fb_draw_rect(win->x, client_y(win), win->w, win->h - WM_TITLE_H, win->bg_color);
+
+    /* 外边框 1px */
+    fb_draw_rect(win->x, win->y, win->w, 1, C_WIN_BORDER);
+    fb_draw_rect(win->x, win->y + win->h - 1, win->w, 1, C_WIN_BORDER);
+    fb_draw_rect(win->x, win->y, 1, win->h, C_WIN_BORDER);
+    fb_draw_rect(win->x + win->w - 1, win->y, 1, win->h, C_WIN_BORDER);
+    }
+
+    /* 控件 */
+    for (int i = 0; i < win->ctrl_count; i++) {
+        wm_ctrl_t *c = &win->ctrls[i];
+        int cx = win->x + c->x;
+        int cy = client_y(win) + c->y;
+        int px = c->px ? c->px : DEF_PX;
+        int selected = ((widx * WM_MAX_CTRLS + i + 1) == g_sel_ctrl);
+        if (c->type == WM_CTRL_LABEL) {
+            font_draw_text_sz(cx, cy, c->text, C_TEXT, FB_TRANSPARENT, px);
+        } else if (c->type == WM_CTRL_BUTTON) {
+            u32 bg = c->clicked ? C_BTN_CLICK : C_BTN_BG;
+            fb_draw_rect(cx, cy, c->w, c->h, bg);
+            /* 边框 */
+            fb_draw_rect(cx, cy, c->w, 1, C_WIN_BORDER);
+            fb_draw_rect(cx, cy + c->h - 1, c->w, 1, C_WIN_BORDER);
+            fb_draw_rect(cx, cy, 1, c->h, C_WIN_BORDER);
+            fb_draw_rect(cx + c->w - 1, cy, 1, c->h, C_WIN_BORDER);
+            /* 文字居中 */
+            int tw = font_text_width_sz(c->text, px);
+            int lh = font_line_height(px);
+            int tx = cx + (c->w - tw) / 2;
+            int ty = cy + (c->h - lh) / 2;
+            if (tx < cx + 4) tx = cx + 4;
+            font_draw_text_sz(tx, ty, c->text, C_TEXT, bg, px);
+        } else if (c->type == WM_CTRL_MENU) {
+            /* 阶段 8.2: 菜单项 —— 无边框左对齐; 按下/选中高亮底反白
+             * 阶段 8.10: 加持久选中高亮 (任务管理器点行反馈, 修复"无法选中"观感) */
+            int lh = font_line_height(px);
+            int ty = cy + (c->h - lh) / 2;
+            if (c->clicked || selected) {
+                fb_draw_rect(cx, cy, c->w, c->h, 0x3377CC);
+                font_draw_text_sz(cx + 10, ty, c->text, 0xFFFFFF, 0x3377CC, px);
+            } else {
+                font_draw_text_sz(cx + 10, ty, c->text, C_TEXT, FB_TRANSPARENT, px);
+            }
+        } else if (c->type == WM_CTRL_ICON) {
+            /* 阶段 8.2: 桌面图标 —— 色块缩略图 + 描边 + 下方白字; 选中画外扩白框 */
+            if (selected)
+                fb_draw_rect(cx - 3, cy - 3, 50, 50, 0xFFFFFF);
+            fb_draw_rect(cx, cy, 44, 44, c->color);
+            fb_draw_rect(cx, cy, 44, 2, 0x2A2A2A);
+            fb_draw_rect(cx, cy + 42, 44, 2, 0x2A2A2A);
+            fb_draw_rect(cx, cy, 2, 44, 0x2A2A2A);
+            fb_draw_rect(cx + 42, cy, 2, 44, 0x2A2A2A);
+            int tw = font_text_width_sz(c->text, px);
+            /* 8.15: 图标文字加阴影 —— 白字直画壁纸/亮背景看不清 (用户反馈) */
+            font_draw_text_shadow(cx + 22 - tw / 2, cy + 50, c->text,
+                                  0xFFFFFF, 0x000000, px);
+        } else if (c->type == WM_CTRL_INPUT) {
+            /* 阶段 8.8: 输入框 —— 白底 + 边框(焦点蓝/非焦点灰) + 文本 + 末尾光标竖线 */
+            int gid = widx * WM_MAX_CTRLS + i + 1;
+            int focused = (gid == g_focus_input);
+            u32 border = focused ? 0x3060D0 : 0x909090;
+            fb_draw_rect(cx, cy, c->w, c->h, 0xFFFFFF);
+            fb_draw_rect(cx, cy, c->w, 1, border);
+            fb_draw_rect(cx, cy + c->h - 1, c->w, 1, border);
+            fb_draw_rect(cx, cy, 1, c->h, border);
+            fb_draw_rect(cx + c->w - 1, cy, 1, c->h, border);
+            font_draw_text_sz(cx + 6, cy + (c->h - font_line_height(px)) / 2,
+                              c->text, 0x111111, 0xFFFFFF, px);
+            if (focused) {
+                int tw = font_text_width_sz(c->text, px);
+                if (tw > c->w - 16) tw = c->w - 16;
+                fb_draw_rect(cx + 8 + tw, cy + 4, 2, c->h - 8, 0x111111);
+            }
+        } else if (c->type == WM_CTRL_VSCROLL) {
+            /* 8.15: 垂直滚动条 —— 轨道 + 上下箭头块 + 比例滑块 (宽 16) */
+            fb_draw_rect(cx, cy, 16, c->h, 0xD8DCE4);
+            fb_draw_rect(cx, cy, 16, 1, 0x8890A0);
+            fb_draw_rect(cx, cy + c->h - 1, 16, 1, 0x8890A0);
+            fb_draw_rect(cx, cy, 1, c->h, 0x8890A0);
+            fb_draw_rect(cx + 15, cy, 1, c->h, 0x8890A0);
+            int ah = 16;   /* 箭头块高 = 宽 */
+            fb_draw_rect(cx + 1, cy + 1, 14, ah - 2, 0xC0C6D0);
+            fb_draw_rect(cx + 1, cy + c->h - ah + 1, 14, ah - 2, 0xC0C6D0);
+            for (int i = 0; i < 6; i++) {
+                int hw = 5 - i;
+                fb_draw_rect(cx + 8 - i, cy + 3 + i, i * 2 + 1, 1, 0x404040);
+                fb_draw_rect(cx + 8 - hw, cy + c->h - 4 - hw, hw * 2 + 1, 1, 0x404040);
+            }
+            int track = c->h - ah * 2;
+            if (track > 12 && c->vmax > 0) {
+                int kh = track / 4;
+                if (kh < 12) kh = 12;
+                if (kh > track - 4) kh = track - 4;
+                int ky = cy + ah + (track - kh) * c->value / c->vmax;
+                fb_draw_rect(cx + 3, ky, 10, kh, 0x506070);
+                fb_draw_rect(cx + 3, ky, 10, 1, 0x203040);
+                fb_draw_rect(cx + 3, ky + kh - 1, 10, 1, 0x203040);
+            }
+        } else if (c->type == WM_CTRL_IMAGE) {
+            /* 阶段 8.8: 图片 —— 像素池 blit (拉伸到控件区, A=0 透明跳过)
+             * 像素格式 (编辑器 getImageData 小端 u32): A<<24|B<<16|G<<8|R */
+            u32 *pxs = g_imgpool[c->img_slot];
+            for (int iy = 0; iy < c->h && iy < 512; iy++) {
+                int sy = iy * c->img_h / c->h;
+                for (int ix = 0; ix < c->w && ix < 512; ix++) {
+                    u32 v = pxs[sy * c->img_w + ix * c->img_w / c->w];
+                    if ((v >> 24) == 0) continue;      /* 透明跳过 */
+                    fb_put_pixel(cx + ix, cy + iy,
+                                 ((v & 0xFF) << 16) | (v & 0xFF00) |
+                                 ((v >> 16) & 0xFF));
+                }
+            }
+        }
+    }
+}
+
+void wm_render(void) {
+    /* 阶段 8.8: 四层渲染 — 壁纸(最底) → 图标(比壁纸高一点) → 应用窗口(z序) → 任务栏(sys_poll画) */
+    /* 1. 壁纸层 */
+    for (int i = 0; i < g_win_count; i++)
+        if (g_windows[i].visible && !g_windows[i].dead && g_windows[i].layer == 1)
+            draw_window(&g_windows[i]);
+    /* 2. 图标层 (壁纸之上, 应用之下) */
+    for (int i = 0; i < g_win_count; i++)
+        if (g_windows[i].visible && !g_windows[i].dead && g_windows[i].layer == 2)
+            draw_window(&g_windows[i]);
+    /* 3. 普通窗口层 (z 序从底到顶) */
+    for (int i = g_zn - 1; i >= 0; i--) {
+        int idx = g_z[i];
+        if (idx >= 0 && idx < g_win_count && g_windows[idx].visible &&
+            g_windows[idx].layer == 0)
+            draw_window(&g_windows[idx]);
+    }
+}
+
+/* ---- 事件处理 ---- */
+void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
+    int pressed  = (btn & 1) && !(prev_btn & 1);   /* 按下边沿 */
+    int released = !(btn & 1) && (prev_btn & 1);  /* 松开边沿 */
+    int rpressed = (btn & 2) && !(prev_btn & 2);  /* 阶段 8.1: 右键按下边沿 */
+
+    /* 右键: 锁存命中最顶层的窗口 + 坐标, 报 -2 (松开不处理) */
+    if (rpressed) {
+        sysmenu_close();   /* 阶段 8.11: 菜单开着时右键 = 关旧菜单再处理新右键 */
+        startmenu_close(); /* 8.15: 开始菜单同样关闭 */
+        g_ev_kind = 2;
+        g_ev_x = mx; g_ev_y = my;
+        g_ev_win = -1;
+        /* 阶段 8.11: 任务栏区右键最优先 —— 强制路由给壁纸属主 (桌面 shell)。
+         * 之前靠 z 序漏过才落到壁纸: 应用窗口拖下来盖住任务栏时任务栏右键失灵 */
+        if (my >= fb_height() - WM_TASKBAR_H) {
+            for (int i = 0; i < g_win_count; i++) {
+                wm_window_t *win = &g_windows[i];
+                if (!win->visible || win->dead || win->layer != 1) continue;
+                g_ev_win = i;
+                break;
+            }
+            return;
+        }
+        for (int i = 0; i < g_zn; i++) {          /* 阶段 8.2: 从顶往下 */
+            int idx = g_z[i];
+            wm_window_t *win = &g_windows[idx];
+            if (!win->visible || win->dead) continue;
+            if (hit_win(win, mx, my)) { g_ev_win = idx; break; }
+        }
+        /* 阶段 8.10: 修复四层重构后桌面右键失效 —— 壁纸/图标层不在 z 序,
+         * z 序未命中时回退查图标层(layer 2) -> 壁纸层(layer 1)。
+         * 壁纸全屏含任务栏区 -> 桌面 shell 收到, 任务栏区右键按坐标分流 */
+        if (g_ev_win < 0) {
+            for (int i = 0; i < g_win_count; i++) {
+                wm_window_t *win = &g_windows[i];
+                if (!win->visible || win->dead || win->layer != 2) continue;
+                if (hit_win(win, mx, my)) { g_ev_win = i; break; }
+            }
+        }
+        if (g_ev_win < 0) {
+            for (int i = 0; i < g_win_count; i++) {
+                wm_window_t *win = &g_windows[i];
+                if (!win->visible || win->dead || win->layer != 1) continue;
+                if (hit_win(win, mx, my)) { g_ev_win = i; break; }
+            }
+        }
+        /* 阶段 8.11: 命中普通窗口的标题栏 -> 内核系统菜单 (全局窗口右键)。
+         * 标题栏属内核地盘 (同三键), 客户区右键仍归应用自己。 */
+        if (g_ev_win >= 0) {
+            wm_window_t *win = &g_windows[g_ev_win];
+            if (!win->plain && hit_titlebar(win, mx, my)) {
+                g_ev_kind = 0;          /* 不发给应用 */
+                sysmenu_open(g_ev_win, mx, my);
+            }
+        }
+        return;
+    }
+
+    /* 拖动中/缩放中的窗口优先处理 */
+    if (g_active && (g_active->dragging || g_active->resizing)) {
+        if (btn & 1) {
+            if (g_active->dragging) {
+                /* 更新窗口位置 */
+                g_active->x = mx - g_active->drag_off_x;
+                g_active->y = my - g_active->drag_off_y;
+                /* 阶段 8.10: 允许拖出屏幕 (窗口真实存在于屏外, Windows 习惯),
+                 * 但保证标题栏一条留在屏内可拖回: 左右留 80px, 顶不出屏,
+                 * 底可沉到任务栏后 (顶最多到任务栏上沿) */
+                int W = g_active->w;
+                if (g_active->x < -(W - 80)) g_active->x = -(W - 80);
+                if (g_active->x > fb_width() - 80) g_active->x = fb_width() - 80;
+                if (g_active->y < 0) g_active->y = 0;
+                if (g_active->y > fb_height() - 40) g_active->y = fb_height() - 40;
+            } else {
+                /* 阶段 8.10: 右下角拖拽缩放 (跟随鼠标改 w/h, 钾最小尺寸) */
+                int nw = mx - g_active->x;
+                int nh = my - g_active->y;
+                if (nw < WM_MIN_W) nw = WM_MIN_W;
+                if (nh < WM_MIN_H) nh = WM_MIN_H;
+                if (nw > fb_width()) nw = fb_width();
+                if (nh > fb_height()) nh = fb_height();
+                g_active->w = nw;
+                g_active->h = nh;
+            }
+        } else {
+            g_active->dragging = 0;
+            g_active->resizing = 0;
+        }
+        return;
+    }
+
+    /* 按下: 选中窗口 + 可能开始拖动/点击按钮 */
+    if (pressed) {
+        g_press_empty = 0;
+        /* 阶段 8.11: 系统菜单打开时最优先处理 ——
+         * 点菜单项执行动作; 点外部关闭菜单并吞掉本次点击 (Windows 习惯) */
+        if (g_sysm_win >= 0) {
+            int sn = sysmenu_n(&g_windows[g_sysm_win]);
+            if (mx >= g_sysm_x && mx < g_sysm_x + SYSMENU_W &&
+                my >= g_sysm_y + 4 &&
+                my < g_sysm_y + 4 + sn * SYSMENU_IH) {
+                sysmenu_pick((my - g_sysm_y - 4) / SYSMENU_IH);
+            } else {
+                sysmenu_close();
+            }
+            return;
+        }
+        /* 8.15: 开始菜单打开时最优先处理 (同 sysmenu 模式) ——
+         * 点菜单项 spawn 应用; 点徽标区 (hit_taskbar 会切换) 之外 = 关闭 */
+        if (g_start_open) {
+            if (mx >= g_start_x && mx < g_start_x + STARTMENU_W &&
+                my >= g_start_y + 4 &&
+                my < g_start_y + 4 + STARTMENU_N * STARTMENU_IH) {
+                startmenu_pick(my);
+            } else {
+                startmenu_close();
+            }
+            return;
+        }
+        /* 阶段 8.5: 先检任务栏 (永远置顶, 命中优先处理) */
+        if (hit_taskbar(mx, my, 1)) return;
+        /* 阶段 8.2: 按 z 序从顶往下找; 命中的窗口提升到顶 (点击切前台) */
+        for (int i = 0; i < g_zn; i++) {
+            int idx = g_z[i];
+            wm_window_t *win = &g_windows[idx];
+            if (!win->visible || !hit_win(win, mx, my)) continue;
+            z_push(idx);   /* 置顶 (不动槽号, 控件编号不变) */
+            g_active = win;
+            /* 阶段 8.10: 右下角命中 (18x18) -> 开始缩放
+             * 8.17: 不可拉伸窗口 (!resizable) 也不可缩放 */
+            if (!win->plain && !win->maximized && win->resizable &&
+                mx >= win->x + win->w - 18 && mx < win->x + win->w &&
+                my >= win->y + win->h - 18 && my < win->y + win->h) {
+                win->resizing = 1;
+                return;
+            }
+            /* 8.15 修复: 三键判定独立于最大化 —— 原来三键被包在
+             * !win->maximized 里, 窗口一全屏 就点不了 (还原/关闭全失灵,
+             * 用户反馈"全屏之后不能再缩小也不能关闭")。只把拖动留在限制内。 */
+            if (!win->plain && hit_titlebar(win, mx, my)) {
+                if (hit_btn_close(win, mx, my)) { wm_close_window(win); return; }
+                /* 8.17: 不可拉伸窗口无最大化键 —— hit_btn_max 永不命中 (键位不在) */
+                if (win->resizable && hit_btn_max(win, mx, my))   {
+                    if (win->maximized) wm_restore(win); else wm_maximize(win);
+                    return;
+                }
+                if (hit_btn_min(win, mx, my))   { wm_minimize(win); return; }
+                /* 标题栏: 开始拖动 (无框窗口如桌面背景不可拖; 最大化时不可拖, 固定满屏) */
+                if (!win->maximized) {
+                    win->dragging = 1;
+                    win->drag_off_x = mx - win->x;
+                    win->drag_off_y = my - win->y;
+                }
+            }
+            /* 客户区: 检查可点击控件 (按钮/菜单项/图标) */
+            else {
+                int cxi = mx - win->x;
+                int cyi = my - client_y(win);
+                int hit_btn = 0;
+                for (int j = 0; j < win->ctrl_count; j++) {
+                    wm_ctrl_t *c = &win->ctrls[j];
+                    if (is_clickable(c) && hit_ctrl(c, cxi, cyi)) {
+                        c->clicked = 1;
+                        hit_btn = 1;
+                    }
+                    /* 阶段 8.8: 点击输入框获焦点 (不算按钮命中) */
+                    if (c->type == WM_CTRL_INPUT && hit_ctrl(c, cxi, cyi)) {
+                        g_focus_input =
+                            (int)((win - g_windows) * WM_MAX_CTRLS + j + 1);
+                        hit_btn = 1;
+                    }
+                }
+                /* 阶段 8.1: 点在窗口内但没中可点击控件 -> 空白点击候选 */
+                if (!hit_btn) {
+                    g_press_empty = 1;
+                    g_ev_win = idx; g_ev_x = mx; g_ev_y = my;
+                }
+            }
+            return;
+        }
+        /* 应用窗口没命中: 回退检查图标层 (layer 2, 在应用下面) */
+        for (int i = 0; i < g_win_count; i++) {
+            wm_window_t *win = &g_windows[i];
+            if (!win->visible || win->dead || win->layer != 2) continue;
+            if (!hit_win(win, mx, my)) continue;
+            g_active = win;
+            int cxi = mx - win->x;
+            int cyi = my - client_y(win);
+            int hit_btn = 0;
+            for (int j = 0; j < win->ctrl_count; j++) {
+                wm_ctrl_t *c = &win->ctrls[j];
+                if (is_clickable(c) && hit_ctrl(c, cxi, cyi)) {
+                    c->clicked = 1; hit_btn = 1;
+                }
+            }
+            if (!hit_btn) { g_press_empty = 1; g_ev_win = i; g_ev_x = mx; g_ev_y = my; }
+            return;
+        }
+        /* 回退检查壁纸层 (layer 1, 右键/空白) */
+        for (int i = 0; i < g_win_count; i++) {
+            wm_window_t *win = &g_windows[i];
+            if (!win->visible || win->dead || win->layer != 1) continue;
+            if (!hit_win(win, mx, my)) continue;
+            g_press_empty = 1; g_ev_win = i; g_ev_x = mx; g_ev_y = my;
+            return;
+        }
+        /* 点在所有窗口外: 取消活动 + 空白点击候选 */
+        g_active = 0;
+        g_press_empty = 1;
+        g_ev_win = -1; g_ev_x = mx; g_ev_y = my;
+        return;
+    }
+
+    /* 松开: 触发按钮回调 + 锁存点击事件 (供 syscall 轮询) */
+    if (released && g_active) {
+        wm_window_t *win = g_active;
+        int cxi = mx - win->x;
+        int cyi = my - client_y(win);
+        for (int j = 0; j < win->ctrl_count; j++) {
+            wm_ctrl_t *c = &win->ctrls[j];
+            if (!is_clickable(c)) continue;
+            if (c->clicked && hit_ctrl(c, cxi, cyi)) {
+                if (c->type == WM_CTRL_VSCROLL) {
+                    /* 8.15: 按点击位置调滚动值
+                     * (上箭头 -1 / 下箭头 +1 / 滑块上方 -3 / 滑块下方 +3),
+                     * 随后锁存点击事件 → qithon 绑定回调重读值重绘列表 */
+                    int rel_y = cyi - c->y;
+                    int ah = 16;
+                    if (rel_y < ah) {
+                        if (c->value > 0) c->value--;
+                    } else if (rel_y >= c->h - ah) {
+                        if (c->value < c->vmax) c->value++;
+                    } else {
+                        int track = c->h - ah * 2;
+                        int kh = track / 4;
+                        if (kh < 12) kh = 12;
+                        if (kh > track - 4) kh = track - 4;
+                        int ky = ah + (track - kh) * c->value / (c->vmax ? c->vmax : 1);
+                        int step = 3;
+                        if (rel_y < ky + kh / 2) c->value -= step;
+                        else                     c->value += step;
+                        if (c->value < 0) c->value = 0;
+                        if (c->value > c->vmax) c->value = c->vmax;
+                    }
+                }
+                /* 锁存点击 (无论有无内核回调; 用户进程经 SYS_win_poll 读取) */
+                g_click_ctrl =
+                    (int)((win - g_windows) * WM_MAX_CTRLS + j + 1);
+                if (c->on_click) c->on_click(c);
+            }
+            c->clicked = 0;
+        }
+    }
+    /* 阶段 8.1: 空白点击 —— 按下时没中任何按钮, 松开也没锁存控件 -> 报 -3
+     * (win/x/y 用按下时刻锁存的值; 点窗口外/客户区空白都算) */
+    if (released && g_press_empty) {
+        g_press_empty = 0;
+        g_ev_kind = 3;
+    }
+}
+
+/* ---- 阶段 6: syscall GUI 支撑 ---- */
+
+void wm_mark_dirty(void) { g_dirty = 1; }
+
+wm_window_t *wm_win(int idx) {
+    if (idx < 0 || idx >= g_win_count) return 0;
+    return &g_windows[idx];
+}
+
+int wm_win_index(wm_window_t *w) {
+    return (int)(w - g_windows);
+}
+
+/* 阶段 8: 关闭某属主进程的全部窗口 (进程退出收尸, 槽可复用) */
+void wm_close_owner_windows(int pid) {
+    int closed = 0;
+    for (int i = 0; i < g_win_count; i++) {
+        wm_window_t *win = &g_windows[i];
+        if (win->dead || !win->visible) continue;
+        if (win->owner_pid == pid) {
+            wm_close_window(win);
+            closed = 1;
+        }
+    }
+    (void)closed;
+}
+
+/* 阶段 8.1: 关闭单个窗口 (死槽可复用) */
+void wm_close_window(wm_window_t *w) {
+    if (!w) return;
+    if (g_active == w) g_active = 0;
+    if (g_sysm_win == wm_win_index(w)) g_sysm_win = -1;  /* 8.11: 系统菜单跟着目标消亡 */
+    w->visible = 0;
+    w->dead = 1;
+    w->ctrl_count = 0;
+    z_drop(wm_win_index(w));   /* 阶段 8.2: 出 z 序 */
+    wm_mark_dirty();
+}
+
+/* 阶段 8.2: 选中/取消选中某控件 (单击选中高亮; 0=全部取消) */
+void wm_select_ctrl(int ctrl_id) {
+    g_sel_ctrl = ctrl_id;
+    wm_mark_dirty();
+}
+
+/* ---- 阶段 8.5: 窗口三键操作 ---- */
+
+void wm_minimize(wm_window_t *w) {
+    if (!w || w->plain) return;   /* 无框窗口(桌面/菜单)不最小化 */
+    w->minimized = 1;
+    if (g_active == w) g_active = 0;
+    wm_mark_dirty();
+}
+
+void wm_maximize(wm_window_t *w) {
+    if (!w || w->plain || w->maximized || !w->resizable) return;   /* 8.17 守卫 */
+    w->prev_x = w->x; w->prev_y = w->y; w->prev_w = w->w; w->prev_h = w->h;
+    w->x = 0; w->y = 0;   /* 阶段 8.10: 顶部状态栏已移除, 从屏幕顶开始 */
+    w->w = fb_width();
+    w->h = fb_height() - WM_TASKBAR_H;
+    w->maximized = 1;
+    wm_mark_dirty();
+}
+
+void wm_restore(wm_window_t *w) {
+    if (!w || !w->maximized) return;
+    w->x = w->prev_x; w->y = w->prev_y; w->w = w->prev_w; w->h = w->prev_h;
+    w->maximized = 0;
+    wm_mark_dirty();
+}
+
+/* 阶段 8.1: 最近一次右键/空白点击事件信息 (打包给 SYS_ev_info) */
+long wm_ev_info(void) {
+    long win = (g_ev_win < 0) ? 0 : (long)(g_ev_win + 1);   /* 1 基, 0=无 */
+    return win | ((long)g_ev_x << 8) | ((long)g_ev_y << 20);
+}
+
+/* 阶段 8: 整窗涂色 (客户区底色, 桌面背景) */
+void wm_paint_window(wm_window_t *win, u32 rgb) {
+    if (!win) return;
+    win->bg_color = rgb;
+    wm_mark_dirty();
+}
+
+void wm_draw_desktop(void) {
+    /* 阶段 8.10: 顶部状态栏移除 (用户: 系统名称不需要, 挪到 设置-关于);
+     * 时钟底部任务栏已有。保留空壳: 渲染管线引用不变。
+     * 屏幕全高可用 (最大化 y=0, 壁纸/图标全屏)。 */
+}
+
+/* 阶段 8.5: 底部任务栏 —— 列举所有可见窗口的按钮 + 时钟 (永远置顶)。
+ * 点击任务栏窗口按钮: 切该窗口到最顶 + 取消最小化 (还原) */
+static int g_taskbar_hit = -1;   /* 任务栏按钮命中序号 (按下锁存, 松开判定) */
+void wm_draw_taskbar(void) {
+    int ty = fb_height() - WM_TASKBAR_H;
+    fb_draw_rect(0, ty, fb_width(), WM_TASKBAR_H, 0x1A1A2E);
+    /* 左侧开始按钮 (8.15: 可点击弹开始菜单, 开着时高亮反馈) */
+    fb_draw_rect(4, ty + 6, 70, WM_TASKBAR_H - 12,
+                 g_start_open ? 0x4A90E2 : 0x3377CC);
+    font_draw_text_sz(16, ty + 10, "NDNUTO", 0xFFFFFF, g_start_open ? 0x4A90E2 : 0x3377CC, 16);
+    /* 阶段 8.8: 窗口按钮 — 默认显示小图标方块, 鼠标悬停时展开显示名字
+     * (Windows 风格: 平时只有图标, 悬停变长出名字) */
+    int bx = 82;
+    int icon_w = 36;       /* 默认窄: 只显示图标 */
+    int hover_w = 120;      /* 悬停时宽: 图标+名字 */
+    int mx = g_mouse_x, my = g_mouse_y;
+    for (int i = 0; i < g_win_count; i++) {
+        wm_window_t *w = &g_windows[i];
+        if (w->dead || !w->visible || w->plain) continue;
+        int hovered = (mx >= bx && mx < bx + hover_w && my >= ty);
+        int bw = hovered ? hover_w : icon_w;
+        u32 bg = (w == g_active && !w->minimized) ? 0x2874A6 :
+                 hovered ? 0x35356E : 0x2A2A4E;
+        fb_draw_rect(bx, ty + 4, bw, WM_TASKBAR_H - 8, bg);
+        /* 图标方块 (左侧, 24×24, 纯色块 —— 阶段 8.10: 不再画标题首字) */
+        fb_draw_rect(bx + 4, ty + 6, 24, WM_TASKBAR_H - 12, 0x4A6cf0);
+        const char *t = w->title ? w->title : "?";
+        /* 悬停时显示完整名字 */
+        if (hovered) {
+            char buf[32]; int n = 0;
+            for (int k = 0; t[k] && n < 10 && n < 30; k++) {
+                unsigned char c = (unsigned char)t[k];
+                if (c >= 0x80) { buf[n++] = t[k]; if (++k < 30) buf[n++] = t[k];
+                                 if (c >= 0xE0 && k < 30) buf[n++] = t[k]; }
+                else buf[n++] = t[k];
+            }
+            buf[n] = 0;
+            font_draw_text_sz(bx + 32, ty + 10, buf, 0xDDDDDD, bg, 16);
+        }
+        bx += bw + 4;
+        if (bx + icon_w > fb_width() - 80) break;
+    }
+    /* 时钟 (右侧) */
+    {
+        u64 secs = proc_tick_total() / 100;
+        int s = (int)(secs % 60), m = (int)((secs / 60) % 60), h = (int)((secs / 3600) % 24);
+        char buf[16]; int n = 0;
+        buf[n++] = (char)('0' + (h / 10) % 10); buf[n++] = (char)('0' + h % 10); buf[n++] = ':';
+        buf[n++] = (char)('0' + (m / 10) % 10); buf[n++] = (char)('0' + m % 10); buf[n++] = ':';
+        buf[n++] = (char)('0' + (s / 10) % 10); buf[n++] = (char)('0' + s % 10); buf[n++] = 0;
+        int tw = font_text_width_sz(buf, 16);
+        /* 8.15: 时钟白字加阴影 (用户反馈不加阴影看不清) */
+        font_draw_text_shadow(fb_width() - tw - 10, ty + 10, buf,
+                              0xFFFFFF, 0x000000, 16);
+    }
+}
+
+/* 阶段 8.5: 任务栏命中检测 (返回 1=命中, 并锁存/还原对应窗口) */
+static int hit_taskbar(int mx, int my, int pressed) {
+    int ty = fb_height() - WM_TASKBAR_H;
+    if (my < ty || my >= ty + WM_TASKBAR_H) return 0;
+    /* 8.15: 徽标区 (左侧 70×28, 与绘制同参数) 最优先 —— 原来只是画的装饰,
+     * 无命中判定, 用户反馈"徽标摁不了的"; 点击 = 开/关开始菜单 */
+    if (mx >= 4 && mx < 74 && my >= ty + 6 && my < ty + WM_TASKBAR_H - 6) {
+        if (pressed) {
+            if (g_start_open) startmenu_close();
+            else startmenu_open();
+        }
+        return 1;
+    }
+    /* 窗口按钮列表 (与绘制同序; 悬停时宽 120, 默认 36) */
+    int bx = 82, icon_w = 36, hover_w = 120;
+    for (int i = 0; i < g_win_count; i++) {
+        wm_window_t *w = &g_windows[i];
+        if (w->dead || !w->visible || w->plain) continue;
+        int hovered = (mx >= bx && mx < bx + hover_w);
+        int bw = hovered ? hover_w : icon_w;
+        if (mx >= bx && mx < bx + bw) {
+            if (pressed) {
+                if (w->minimized) { w->minimized = 0; }
+                z_push(i);
+                g_active = w;
+                wm_mark_dirty();
+            }
+            return 1;
+        }
+        bx += bw + 4;
+        if (bx + icon_w > fb_width() - 80) break;
+    }
+    return 0;
+}
+
+/* 阶段 8.12: 壁纸整屏覆盖时免清屏 —— 清屏 3MB memset 是纯冗余
+ * (壁纸窗口马上把每个像素整屏覆盖); 仅无壁纸时才需要清出底色。 */
+static int wallpaper_covers_screen(void) {
+    for (int i = 0; i < g_win_count; i++) {
+        wm_window_t *w = &g_windows[i];
+        if (!w->visible || w->dead || w->minimized || w->layer != 1) continue;
+        if (w->w == fb_width() && w->h == fb_height()) return 1;
+    }
+    return 0;
+}
+
+long wm_sys_poll(long pid) {
+    /* 1. 泵输入 (IRQ 模式下为 no-op, 事件已由中断入队) */
+    ps2_poll();
+    /* 阶段 8.8: 焦点输入框先吃键盘 (字符/退格; 剩余键 push_back 给用户态) */
+    wm_poll_key_input(pid);
+
+    /* 2. 鼠标事件交给 WM (与 gui_main 相同的鼠标层顺序:
+     *    擦旧箭头 -> 需要时整体重绘 -> 存新背景 -> 画新箭头) */
+    static int prev_btn = 0;
+    static int cmx = -1, cmy = -1;      /* 已画箭头位置 */
+    static u32 cursor_bg[32 * 32];
+    int mx = g_mouse_x, my = g_mouse_y;
+    if (mx < 0) mx = 0;
+    if (my < 0) my = 0;
+    if (mx >= fb_width())  mx = fb_width() - 1;
+    if (my >= fb_height()) my = fb_height() - 1;
+    int btn = g_mouse_buttons;
+    int moved = (mx != cmx || my != cmy);
+    if (btn != prev_btn) g_dirty = 1;          /* 按下高亮变化 */
+    /* 阶段 8: 状态栏时钟每秒走一格 -> 自动标脏 (双缓冲下无闪烁) */
+    static u64 last_sec_tick = 0;
+    u64 now_tick = proc_tick_total();
+    if (now_tick - last_sec_tick >= 100) {
+        last_sec_tick = now_tick;
+        g_dirty = 1;
+    }
+    wm_handle_mouse(mx, my, btn, prev_btn);
+    prev_btn = btn;
+    if (g_active && g_active->dragging) g_dirty = 1;   /* 拖动中窗口在动 */
+
+    if (moved || g_dirty) {
+        /* 阶段 8.10 性能: 内容变化才全量渲染+flip; 鼠标移动只做箭头局部更新
+         * (直写真实屏 32×32 save/restore/draw, 不再每次整屏重绘 —— 之前
+         * 每动一下鼠标就 fb_clear+全部窗口渲染+字体绘制+整屏 flip, 是
+         * 多进程轮询下 CPU 第一大户, 键盘响应慢的直接原因)。
+         * 双缓冲下屏/offscreen 均存窗口层, offscreen 无箭头: dirty 重渲染
+         * flip 覆盖旧箭头后直写新箭头; 纯移动时局部擦旧画新, 状态自洽。
+         * 8.21 硬件光标激活时: 光标由 virtio 设备叠加层渲染, 跳过软件
+         * save/restore/draw (省三步直写 + 省纯移动帧 TRANSFER), 只发
+         * MOVE(纯移动)/UPDATE(形状切换) 小命令; VMware/GOP 恒走软件路径。 */
+        int hw_cur = virtio_gpu_hw_cursor_active();
+        if (fb_can_flip()) {
+            if (g_dirty) {
+                g_dirty = 0;
+                fb_set_target(fb_offscreen());
+                if (!wallpaper_covers_screen())   /* 8.12: 壁纸铺满时免清屏 */
+                    fb_clear(0x2B2B2B);   /* 底色 (桌面窗口未铺满时兑底) */
+                wm_render();          /* 窗口 (含桌面背景窗口, 最小化跳过) */
+                wm_draw_desktop();    /* 空壳 (顶部状态栏已移除) */
+                wm_draw_taskbar();    /* 底部任务栏 (永远置顶) */
+                wm_draw_sysmenu();    /* 8.11: 内核系统菜单 (最顶层浮窗) */
+                wm_draw_startmenu();   /* 8.15: 开始菜单 (sysmenu 之上) */
+                fb_flip();            /* 整屏拷回真实屏, 旧箭头一并覆盖 */
+                fb_set_target(0);
+            } else if (!hw_cur && cmx >= 0) {
+                fb_restore_rect(cmx, cmy, 32, 32, cursor_bg);  /* 擦旧箭头(局部) */
+            }
+            if (hw_cur) {
+                virtio_gpu_cursor_update(mx, my, wm_mouse_on_grip());
+            } else {
+                fb_save_rect(mx, my, 32, 32, cursor_bg);
+                /* 8.17: 鼠标在可拉伸窗口的右下角缩放区 → 双向箭头光标;
+                 * 不可拉伸窗口 / 无窗口位置 仍画普通箭头 */
+                if (wm_mouse_on_grip())
+                    fb_draw_cursor_nwse(mx, my, 0xFFFFFF);
+                else
+                    fb_draw_cursor_arrow(mx, my, 0xFFFFFF);
+            }
+        } else {
+            /* 非双缓冲回退: 原路径 (直写 fb) */
+            if (!hw_cur && cmx >= 0)
+                fb_restore_rect(cmx, cmy, 32, 32, cursor_bg);
+            if (g_dirty) {
+                g_dirty = 0;
+                if (!wallpaper_covers_screen())
+                    fb_clear(0x2B2B2B);
+                wm_render();
+                wm_draw_desktop();
+                wm_draw_taskbar();
+                wm_draw_sysmenu();    /* 8.11: 内核系统菜单 */
+                wm_draw_startmenu();   /* 8.15: 开始菜单 */
+            }
+            if (hw_cur) {
+                virtio_gpu_cursor_update(mx, my, wm_mouse_on_grip());
+            } else {
+                fb_save_rect(mx, my, 32, 32, cursor_bg);
+                if (wm_mouse_on_grip())
+                    fb_draw_cursor_nwse(mx, my, 0xFFFFFF);
+                else
+                    fb_draw_cursor_arrow(mx, my, 0xFFFFFF);
+            }
+        }
+        cmx = mx; cmy = my;
+    }
+
+    /* 3. 交出事件锁存: 点击控件 >0 / 右键 -2 / 空白点击 -3 / 0=无。
+     * 阶段 8.2: 事件按属主路由 —— 事件窗口的属主 != 调用者时不消费不返回,
+     * 留在锁存器等属主进程自己的 poll (多应用共存, 各拿各的输入)。
+     * 命中窗口外 (无属主) 的空白/右键谁也拿不到 -> 丢弃防锁存器卡死。 */
+    int v = g_click_ctrl;
+    if (v) {
+        int widx = (v - 1) / WM_MAX_CTRLS;
+        if (widx < 0 || widx >= g_win_count ||
+            g_windows[widx].owner_pid != pid) return 0;
+        g_click_ctrl = 0;
+        return v;   /* 信息留在 g_ev_win/x/y, native (SYS_ev_info) 随后读 */
+    }
+    if (g_ev_kind) {
+        int w = g_ev_win;
+        if (w < 0) { g_ev_kind = 0; return 0; }
+        if (w >= g_win_count || g_windows[w].owner_pid != pid) return 0;
+        int k = g_ev_kind;
+        g_ev_kind = 0;
+        return -k;
+    }
+    /* 阶段 8.5: 调用者已无可见窗口 (主窗口被 ✕ 关闭) -> 报 -4 让 qithon 退出。
+     * 桌面背景窗口(plain)仍 visible 不受影响; 阶段 8.10: 最小化窗口算活着
+     * (任务栏按钮在, 可还原) —— 之前把 minimized 也当"无窗口"误报 -4,
+     * 导致应用一最小化就被 qithon 自动退出 (窗口/按钮全部消失)。 */
+    int has_visible = 0;
+    for (int i = 0; i < g_win_count; i++) {
+        wm_window_t *w = &g_windows[i];
+        if (w->dead || !w->visible) continue;   /* minimized 算活着 (bug 1) */
+        if (w->owner_pid == pid) { has_visible = 1; break; }
+    }
+    if (!has_visible) return -4;
+    return 0;
+}

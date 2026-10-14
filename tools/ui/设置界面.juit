@@ -1,0 +1,12 @@
+win|w=460|h=520|title=NDNUTO 设置|resizable=0
+button|id=外观导航|x=12|y=0|w=120|h=32|text=外观|color=3450D8|layer=导航
+button|id=关于导航|x=140|y=0|w=120|h=32|text=关于|color=3450D8|layer=导航
+label|id=现字号标签|x=12|y=42|w=105|h=32|text=现字号: 20 px|layer=外观
+button|id=小按钮|x=12|y=76|w=200|h=32|text=小 (16px)|color=3450D8|layer=外观
+button|id=中按钮|x=12|y=118|w=200|h=32|text=中 (20px)|color=3450D8|layer=外观
+button|id=大按钮|x=12|y=160|w=200|h=32|text=大 (24px)|color=3450D8|layer=外观
+button|id=特大按钮|x=12|y=202|w=200|h=32|text=特大 (32px)|color=3450D8|layer=外观
+label|id=关于一|x=266|y=0|w=211|h=32|text=NDNUTO OS v0.7 [qithon]|layer=关于
+label|id=关于二|x=18|y=309|w=239|h=42|text=x86-64 自研内核 + qithon 运行时|layer=关于
+label|id=关于三|x=21|y=354|w=238|h=38|text=屏幕: |layer=关于
+label|id=关于五|x=21|y=260|w=249|h=32|text=磁盘: |layer=关于

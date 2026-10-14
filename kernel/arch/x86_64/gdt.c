@@ -71,4 +71,26 @@ void gdt_init(void) {
     g_gdtr.base  = (u64)g_gdt;
     lgdt(&g_gdtr);
     ltr(TSS_SEL);
+
+    /* 阶段 6 修复 (2026-10-01 实测 #GP err=0x18 定位):
+     * kmain 继承 bootloader 的 CS=0x18 —— RPL0 引用 DPL3 的用户代码段
+     * 描述符。长模式忽略段基址/限长, 执行无恙; 但 CPL0 中断的 iretq
+     * 装载 CS 时 RPL(0)≠DPL(3) -> #GP(0x18)。
+     * 老构建从未在"纯 kmain 上下文"开过中断 (ps2_init 在经历过
+     * syscall 的 gui_main 里跑, CS 已是 0x08), 故未暴露。
+     * lgdt 不改 CS —— 用 far return 重建 CS=0x08, 顺带把 DS/ES/SS
+     * 换成内核数据段 (bootloader 留下的也是 0x08 代码段)。
+     * 必须在 gdt_init (IF=0, 尚无中断) 里做, 恰好是唯一安全时机。 */
+    __asm__ volatile (
+        "movw $0x10, %%ax\n\t"
+        "movw %%ax, %%ds\n\t"
+        "movw %%ax, %%es\n\t"
+        "pushq $0x08\n\t"          /* far return 帧: [RIP, CS] */
+        "leaq 9f(%%rip), %%rax\n\t"
+        "pushq %%rax\n\t"
+        "lretq\n"
+        "9:\n\t"
+        "movw $0x10, %%ax\n\t"
+        "movw %%ax, %%ss\n\t"      /* mov 到 SS 硬件自动屏蔽一条指令的中断 */
+        ::: "ax", "memory");
 }
