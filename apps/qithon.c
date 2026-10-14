@@ -1465,6 +1465,7 @@ enum { NA_LEN, NA_TYPE, NA_TOINT, NA_TOFLOAT, NA_TOSTR, NA_TOBOOL, NA_RAND,
     NA_KEYPOLL,
     /* 阶段 8.6: 磁盘 FAT16 文件 (命名避开关键字前缀: 磁/存/读 安全) */
     NA_DISKOK, NA_DWRITE, NA_DREAD, NA_DCOUNT, NA_DITEM,
+    NA_DDEL,
     /* 阶段 8.7: 取最后按键 (记事本打字) */
     NA_LASTKEY, NA_CHR,
     /* 阶段 8.8: .jui 界面 (载入界面/绑定控件事件/取输入框内容; 命名避关键字前缀) */
@@ -1481,6 +1482,8 @@ enum { NA_LEN, NA_TYPE, NA_TOINT, NA_TOFLOAT, NA_TOSTR, NA_TOBOOL, NA_RAND,
     NA_LOGIN, NA_SETUID, NA_WHOAMI,
     NA_USERCNT, NA_USERNAME, NA_USERADD, NA_USERDEL,
     NA_ALLOWCNT, NA_ALLOWITEM, NA_SHUTDOWN,
+    /* 9a (8.23 续): UAC 提权 / 权限管理 / 控件几何 */
+    NA_PRIVSPAWN, NA_PERMSET, NA_PERMQUERY, NA_CTRLPOS, NA_CTRLMOVE,
     NAT_COUNT };
 static const char *NATS[NAT_COUNT] = {
     "长度", "类型", "转整数", "转浮点数", "转字符串", "转布尔值",
@@ -1493,6 +1496,7 @@ static const char *NATS[NAT_COUNT] = {
     "选中控件",
     "取按键",
     "磁盘就绪", "保存磁盘文件", "读磁盘文件", "磁盘文件数", "磁盘文件名",
+    "删除磁盘文件",
     "取最后按键",
     "取字符",
     "载入界面", "绑定控件事件", "取输入框内容",
@@ -1504,6 +1508,7 @@ static const char *NATS[NAT_COUNT] = {
     "登录", "设为用户", "用户名",
     "取用户数", "取用户名", "添加用户", "删除用户",
     "取可运行数", "取可运行应用", "关机",
+    "提权启动", "改权限", "查权限", "取控件位置", "移动控件",
 };
 
 /* 阶段 8.1 前置声明: 窗口级事件绑定表 (定义见 GUI 支撑区) + 点击绑定清理
@@ -1524,6 +1529,7 @@ static long q_disk_write(const char *name, const char *data, long len);
 static long q_disk_read(const char *name, char *buf, long cap);
 static long q_disk_count(void);
 static long q_disk_item(long idx, char *buf, long cap);
+static long q_disk_del(const char *name);   /* 9a 续: UAC 清请求 */
 /* 阶段 8.7: 取最后按键 (事件循环分发按键事件后, 处理函数读) */
 static long q_last_key(void);
 /* 阶段 8.8: .jui 加载链 */
@@ -1560,6 +1566,13 @@ static long q_user_del(const char *name);
 static long q_allow_count(void);
 static long q_allow_item(long idx, char *buf, long cap);
 static long q_shutdown(void);
+/* 9a (8.23 续): UAC 提权 / 权限管理 / 控件几何 */
+static long q_priv_spawn(const char *app, const char *pass, const char *arg);
+static long q_perm_set(const char *user, const char *app, long allow);
+static long q_perm_query(const char *user, const char *app);
+static long q_ctrl_radius(long ctrl, long r);
+static long q_ctrl_get_pos(long ctrl);
+static long q_ctrl_set_pos(long ctrl, long x, long y);
 /* 注: 规范原名『幂运算』以保留字『幂』开头, 词法无法作标识符, 故更名『求幂』 */
 
 static u64 g_rand;
@@ -1850,6 +1863,12 @@ static qval native_exec(int id, qval *argv, int argc, u32 line) {
             return qstr(q_sdup0(""));
         return qstr(q_sdup0(buf));
     }
+    case NA_DDEL: {
+        /* 删除磁盘文件(名) -> 0/-1 (UAC 清请求用; 容错, 空盘不阻塞) */
+        if (argc != 1) q_fail("运行错误", "『删除磁盘文件』需要 1 个参数", line);
+        char *nm = qval_to_str(argv[0]);
+        return qint(q_disk_del(nm));
+    }
     case NA_LASTKEY: {
         /* 阶段 8.7: 取最后按键() -> type|key<<8|ch<<16|ctrl<<24|shift<<25
          * (与 取按键() 同格式; 事件循环分发后处理函数读) */
@@ -2008,6 +2027,40 @@ static qval native_exec(int id, qval *argv, int argc, u32 line) {
     case NA_SHUTDOWN: {
         /* 关机() —— 仅管理员; cli+hlt */
         return qint(q_shutdown());
+    }
+
+    /* ---- 9a (8.23 续): UAC 提权 / 权限管理 / 控件几何 ---- */
+    case NA_PRIVSPAWN: {
+        /* 提权启动(应用, 管理员口令) -> 验证后以 uid0 启动 (UAC 确认链);
+         * 失败返回 -1 (口令错/进程表满), UAC 窗提示 */
+        if (argc < 2) q_fail("运行错误", "『提权启动』需要 2~3 个参数 (应用/管理员口令)", line);
+        char *app = qval_to_str(argv[0]);
+        char *pss = qval_to_str(argv[1]);
+        return qint(q_priv_spawn(app, pss, 0));
+    }
+    case NA_PERMSET: {
+        /* 改权限(用户, 应用, 允许) —— 仅管理员; 按用户名单项加/删 (属性窗) */
+        if (argc != 3) q_fail("运行错误", "『改权限』需要 3 个参数 (用户/应用/允许)", line);
+        char *usr = qval_to_str(argv[0]);
+        char *app = qval_to_str(argv[1]);
+        return qint(q_perm_set(usr, app, ival_of(argv[2])));
+    }
+    case NA_PERMQUERY: {
+        /* 查权限(用户, 应用) -> 1=允许 0=拒绝 (属性窗加载时显示) */
+        if (argc != 2) q_fail("运行错误", "『查权限』需要 2 个参数 (用户/应用)", line);
+        char *usr = qval_to_str(argv[0]);
+        char *app = qval_to_str(argv[1]);
+        return qint(q_perm_query(usr, app));
+    }
+    case NA_CTRLPOS: {
+        /* 取控件位置(控件号) -> x|y<<12 (快捷方式布局存取) */
+        if (argc != 1) q_fail("运行错误", "『取控件位置』需要 1 个参数", line);
+        return qint(q_ctrl_get_pos(ival_of(argv[0])));
+    }
+    case NA_CTRLMOVE: {
+        /* 移动控件(控件号, x, y) —— 位置可调的核心 (JUI 微调/桌面布局) */
+        if (argc != 3) q_fail("运行错误", "『移动控件』需要 3 个参数 (控件号/x/y)", line);
+        return qint(q_ctrl_set_pos(ival_of(argv[0]), ival_of(argv[1]), ival_of(argv[2])));
     }
     }
     q_fail("运行错误", "未知的内建函数", line);
@@ -2278,7 +2331,7 @@ static long q_load_ui_layer(const char *path, long win, const char *layer, u32 l
             if (linebuf[i] == '|') { linebuf[i] = 0; parts[np++] = &linebuf[i+1]; }
         /* kv 提取 (阶段 8.14: 加 layer 字段 —— 控件归属图层名) */
         char id[32] = "", text[128] = "", asset[32] = "", layern[32] = "";
-        long x = 0, y = 0, cw = 80, ch2 = 32, w = 0, h = 0, vmax = 0, r_on = -1;
+        long x = 0, y = 0, cw = 80, ch2 = 32, w = 0, h = 0, vmax = 0, r_on = -1, rad = 0;
         for (int i = 1; i < np; i++) {
             char *eq = 0;
             for (char *p = parts[i]; *p; p++) if (*p == '=') { eq = p; break; }
@@ -2298,6 +2351,7 @@ static long q_load_ui_layer(const char *path, long win, const char *layer, u32 l
             else if (kl == 1 && key[0] == 'w') w = jui_atol(val);
             else if (kl == 1 && key[0] == 'h') h = jui_atol(val);
             else if (kl == 4 && q_memcmp(key, "vmax", 4) == 0) vmax = jui_atol(val);
+            else if (kl == 6 && q_memcmp(key, "radius", 6) == 0) rad = jui_atol(val);
             else if (kl == 9 && q_memcmp(key, "resizable", 9) == 0) r_on = jui_atol(val);
             else if (kl == 5 && q_memcmp(key, "title", 5) == 0)   /* 8.16: win 行标题 (此前从未解析, 恒默认) */
                 { q_memcpy(text, val, vl < 128 ? vl : 127); text[vl < 128 ? vl : 127] = 0; }
@@ -2318,6 +2372,7 @@ static long q_load_ui_layer(const char *path, long win, const char *layer, u32 l
             if (r_on >= 0) q_gui_resizable(win, r_on ? 1 : 0);
         } else if (q_memcmp(tp, "button", 6) == 0) {
             long cid = q_gui_button(win, x | (y << 12) | (cw << 24) | (ch2 << 36), text);
+            if (rad > 0 && cid > 0) q_ctrl_radius(cid, rad);   /* 9a: JUI radius */
             if (cid > 0 && id[0]) { scope_set_str(id, qint(cid)); made++; }
             if (y + ch2 > flow_max) flow_max = y + ch2;   /* 8.16: 流式底边 */
         } else if (q_memcmp(tp, "label", 5) == 0) {
@@ -2989,6 +3044,7 @@ static void qbc_fixup_offsets_to_ptrs(void) {
 #define SYS_disk_read    42         /* disk_read(name, buf, cap) */
 #define SYS_disk_list    43         /* disk_list() -> 根目录文件数 (缓存) */
 #define SYS_disk_item    44         /* disk_item(idx, buf, cap) -> 大小 */
+#define SYS_disk_del     80         /* 9a 续: disk_del(name) (UAC 清请求; 45=win_input 已占) */
 #define SYS_win_input    45         /* 8.8: 输入框控件 */
 #define SYS_win_image    46         /* 8.8: 图片控件 */
 #define SYS_win_gettext  47
@@ -3015,6 +3071,13 @@ static void qbc_fixup_offsets_to_ptrs(void) {
 #define SYS_allow_count  67       /* allow_count() */
 #define SYS_allow_item   68       /* allow_item(idx, buf, len) */
 #define SYS_shutdown     69       /* shutdown(); 仅 uid0 */
+/* 9a (8.23 续): UAC/权限/控件几何 (号段与 kernel/proc/proc.h 同步!) */
+#define SYS_priv_spawn    70       /* priv_spawn(app, admin_pass, arg) -> pid/-1 */
+#define SYS_perm_set      71       /* perm_set(user, app, allow); 仅 uid0 */
+#define SYS_perm_query    72       /* perm_query(user, app) -> 1/0 */
+#define SYS_ctrl_radius   73       /* ctrl_radius(ctrl, r) 设圆角 (.jui radius) */
+#define SYS_ctrl_get_pos  75       /* ctrl_get_pos(ctrl) -> x|y<<12 */
+#define SYS_ctrl_set_pos  76       /* ctrl_set_pos(ctrl, x, y) 移动控件 */
 
 static long sys3(long nr, long a1, long a2, long a3) {
     long ret;
@@ -3143,6 +3206,9 @@ static long q_disk_count(void) { return sys0(SYS_disk_list); }
 static long q_disk_item(long idx, char *buf, long cap) {
     return sys3(SYS_disk_item, idx, (long)buf, cap);
 }
+static long q_disk_del(const char *name) {   /* 9a 续: UAC 清中转请求 */
+    return sys3(SYS_disk_del, (long)name, 0, 0);
+}
 static long q_last_key(void) { return g_last_key; }
 
 /* 阶段 8.8: .jui 控件桥 */
@@ -3186,6 +3252,25 @@ static long q_allow_item(long idx, char *buf, long cap) {
     return sys3(SYS_allow_item, idx, (long)buf, cap);
 }
 static long q_shutdown(void) { return sys3(SYS_shutdown, 0, 0, 0); }
+/* 9a (8.23 续): UAC 提权 / 权限管理 / 控件几何 */
+static long q_priv_spawn(const char *app, const char *pass, const char *arg) {
+    return sys3(SYS_priv_spawn, (long)app, (long)pass, (long)arg);
+}
+static long q_perm_set(const char *user, const char *app, long allow) {
+    return sys3(SYS_perm_set, (long)user, (long)app, allow);
+}
+static long q_perm_query(const char *user, const char *app) {
+    return sys3(SYS_perm_query, (long)user, (long)app, 0);
+}
+static long q_ctrl_radius(long ctrl, long r) {
+    return sys3(SYS_ctrl_radius, ctrl, r, 0);
+}
+static long q_ctrl_get_pos(long ctrl) {
+    return sys3(SYS_ctrl_get_pos, ctrl, 0, 0);
+}
+static long q_ctrl_set_pos(long ctrl, long x, long y) {
+    return sys3(SYS_ctrl_set_pos, ctrl, x, y);
+}
 
 /* 阶段 8.9: 任务管理器桥 */
 static long q_ps_count(void) { return sys0(SYS_ps); }
@@ -3405,6 +3490,26 @@ static long q_allow_item(long idx, char *buf, long cap) {
     return 0;
 }
 static long q_shutdown(void) { printf("[gui] 关机\n"); return 0; }
+/* 9a (8.23 续): UAC/权限/控件几何桩 (宿主自测) */
+static long q_priv_spawn(const char *app, const char *pass, const char *arg) {
+    printf("[gui] 提权启动: %s (口令=%s)\n", app, pass); (void)arg; return 1;
+}
+static long q_perm_set(const char *user, const char *app, long allow) {
+    printf("[gui] 改权限: %s %s %s\n", user, app, allow ? "允许" : "拒绝");
+    return 0;
+}
+static long q_perm_query(const char *user, const char *app) {
+    printf("[gui] 查权限: %s / %s\n", user, app); return 1;
+}
+static long q_ctrl_radius(long ctrl, long r) {
+    printf("[gui] 控件 %ld 圆角=%ld\n", ctrl, r); return 0;
+}
+static long q_ctrl_get_pos(long ctrl) {
+    printf("[gui] 取控件位置: %ld\n", ctrl); return 0;
+}
+static long q_ctrl_set_pos(long ctrl, long x, long y) {
+    printf("[gui] 移动控件: %ld -> (%ld,%ld)\n", ctrl, x, y); return 0;
+}
 static long q_gui_create(const char *utf8, int w, int h) {
     printf("[gui] 创建窗口 '%s' (%dx%d)\n", utf8, w, h);
     host_ctrl_seq = 0;
@@ -3520,6 +3625,10 @@ static long q_disk_item(long idx, char *buf, long cap) {
     printf("[gui] 磁盘文件名 %ld\n", idx);
     (void)buf; (void)cap;
     return -1;
+}
+static long q_disk_del(const char *name) {   /* 9a 续: host 桩 */
+    printf("[gui] 删除磁盘文件: %s\n", name);
+    return 0;
 }
 static long q_last_key(void) {
     printf("[gui] 取最后按键\n");

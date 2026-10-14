@@ -179,6 +179,42 @@ void fb_draw_rect(int x, int y, int w, int h, u32 rgb) {
             dst[yy * g_fb_pitch_px + xx] = v;
 }
 
+/* ---- 9a (8.23): 圆角矩形 (JUI radius; 扫描线 + 四角 1/4 圆裁剪) ---- */
+static int isqrt_floor(int v) {   /* 整数开方下取整 (r<=64 用) */
+    if (v <= 0) return 0;
+    int s = 0, i = 1;
+    while (s + i <= v) { s += i; i += 2; }
+    return (i - 1) / 2;
+}
+void fb_draw_rect_round(int x, int y, int w, int h, int r, u32 rgb) {
+    if (!g_fb || w <= 0 || h <= 0) return;
+    if (r < 0) r = 0;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    u32 v = pack_rgb(rgb);
+    u32 *dst = g_target ? g_target : g_fb;
+    if (!g_target) fb_dirty(x < 0 ? 0 : x, y < 0 ? 0 : y, w, h);
+    for (int yy = 0; yy < h; yy++) {
+        int dy = -1;                    /* 行圆心距 (负=中段直边) */
+        if (yy < r) dy = (r - 1) - yy;                 /* 上角区 */
+        else if (yy >= h - r) dy = yy - (h - r);       /* 下角区 */
+        int rx0 = 0, rx1 = w;
+        if (dy >= 0) {
+            int off = r - isqrt_floor(r * r - dy * dy);
+            if (off < 0) off = 0;
+            rx0 = off;
+            rx1 = w - off;
+        }
+        int sy = y + yy;
+        if (sy < 0 || sy >= g_fb_h) continue;
+        for (int xx = rx0; xx < rx1; xx++) {
+            int sx = x + xx;
+            if (sx < 0 || sx >= g_fb_w) continue;
+            dst[sy * g_fb_pitch_px + sx] = v;
+        }
+    }
+}
+
 /* ---- 文本渲染 (HZK16, GB2312/ASCII 混排) ---- */
 
 /* 画一个 16x16 点阵字模: 每行 2 字节, 高位在左 */

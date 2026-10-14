@@ -17,6 +17,7 @@ void fb_clear(u32 rgb);
 void fb_put_pixel(int x, int y, u32 rgb);
 u32  fb_get_pixel(int x, int y);   /* 读回像素为 0xRRGGBB (AA 混合透明背景用) */
 void fb_draw_rect(int x, int y, int w, int h, u32 rgb);
+void fb_draw_rect_round(int x, int y, int w, int h, int r, u32 rgb); /* 9a: JUI radius 圆角 */
 
 /* 画一个 16x16 点阵字模 (每行 2 字节, 高位在左, 与 HZK16 相同) */
 void fb_draw_glyph(int x, int y, const u8 *glyph, u32 fg_rgb, u32 bg_rgb);

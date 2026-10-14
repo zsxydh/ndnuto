@@ -493,7 +493,7 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
             if (!perm_check_spawn(g_cur->uid, kpath, ai2 ? karg2 : 0)) {
                 printk("[perm] deny exec uid=%d target=%s\n", g_cur->uid,
                        ai2 ? karg2 : kpath);
-                return -1;
+                return -1;                /* 9a 续: -1=权限拒绝 (桌面/应用可辨并弹 UAC) */
             }
         }
         const char *uarg = (const char *)a2;
@@ -721,7 +721,7 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
             if (!perm_check_spawn(g_cur->uid, kpath, ai2 ? karg2 : 0)) {
                 printk("[perm] deny spawn uid=%d target=%s\n", g_cur->uid,
                        ai2 ? karg2 : kpath);
-                return 0;
+                return -1;                /* 9a 续: -1=权限拒绝 (0=进程表满; 桌面弹 UAC) */
             }
         }
         int ai = 0;
@@ -915,6 +915,16 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
         dst[i] = 0;
         return (long)g_disk_ents[idx].size;
     }
+
+    case SYS_disk_del: {
+        /* 9a (8.23 续): disk_del(name83) -> 0/-1; 磁盘不可用/无此文件容错返 -1
+         * (UAC 清中转请求用; 空盘不阻塞 UAC 流程) */
+        static char knam[64];
+        if (copy_user_str(knam, sizeof(knam), (const char *)a1) < 0) return -1;
+        if (!fat16_ok()) return -1;
+        return fat16_delete(knam);
+    }
+
 
     case SYS_win_input: {
         /* 阶段 8.8: win_input(win, xywh) -> 控件号; 文本初始为空
@@ -1234,9 +1244,139 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
         for (;;) __asm__ volatile("hlt");
         return 0;
     }
+
+    /* ---- 9a (8.23 续): UAC 提权 / 权限管理 / 控件几何 ---- */
+    case SYS_priv_spawn: {
+        /* priv_spawn(app, admin_pass, arg): 验证管理员口令 -> 以 uid0 spawn。
+         * 普通用户点未授权图标 -> 桌面写 UAC_REQ.TXT -> UAC.jky 收口令调这里。 */
+        static char kapp[256], kpass[64];
+        if (copy_user_str(kapp, sizeof(kapp), (const char *)a1) < 0) return -1;
+        if (copy_user_str(kpass, sizeof(kpass), (const char *)a2) < 0) return -1;
+        user_t *admin = 0;
+        for (int i = 0; i < g_user_count; i++)
+            if (g_users[i].uid == 0) { admin = &g_users[i]; break; }
+        if (!admin || u_streq(admin->pass, kpass) != 0) {
+            printk("[perm] UAC 口令错误 (pid %d, 目标 %s)\n", g_cur->pid, kapp);
+            return -1;
+        }
+        static char karg[USER_ARG_MAX + 1];
+        const char *uarg = (const char *)a3;
+        int ai = 0;
+        if (uarg && (u64)uarg >= USER_CODE_BASE && (u64)uarg < USER_CODE_END) {
+            while (ai < USER_ARG_MAX && (u64)(uarg + ai) < USER_CODE_END && uarg[ai]) {
+                karg[ai] = uarg[ai]; ai++;
+            }
+        }
+        karg[ai] = 0;
+        u64 saved_cr3 = g_cur->pml4_phys;
+        wr_cr3(g_kernel_cr3);
+        int saved_uid = g_cur->uid;
+        g_cur->uid = 0;                  /* 提权: 新进程继承 uid0 */
+        long newpid = proc_create_from_file_arg(kapp, ai ? karg : 0);
+        g_cur->uid = saved_uid;          /* 发起者自身不提权 */
+        wr_cr3(saved_cr3);
+        if (newpid < 0) return -1;
+        proc_t *t = find_by_pid((int)newpid);
+        if (t) {
+            t->uid = 0;                  /* 双保险 (继承链已给, 显式钉死) */
+            const char *base = ai ? karg : kapp;
+            for (const char *p = base; *p; p++) if (*p == '/') base = p + 1;
+            int bi = 0;
+            while (base[bi] && base[bi] != '.') {
+                if (bi < 23) t->name[bi] = base[bi];
+                bi++;
+            }
+            if (bi > 23) bi = 23;
+            t->name[bi] = 0;
+        }
+        printk("[perm] UAC 提权启动: pid %d ('%s') uid=0\n", (int)newpid, kapp);
+        return newpid;
+    }
+
+    case SYS_perm_set: {
+        /* perm_set(user, app, allow): 仅 uid0; 用户清单增/删应用 (属性窗) */
+        if (g_cur->uid != 0) { printk("[perm] deny perm_set uid=%d\n", g_cur->uid); return -1; }
+        static char kuser[64], kapp[256];
+        if (copy_user_str(kuser, sizeof(kuser), (const char *)a1) < 0) return -1;
+        if (copy_user_str(kapp, sizeof(kapp), (const char *)a2) < 0) return -1;
+        user_t *u = user_find(kuser);
+        if (!u || u->uid == 0) return -1;           /* 管理员全权, 不需清单 */
+        int allow = (int)a3;
+        int w = 0;                                   /* 删同基名旧条目 (jky/qbc 归一) */
+        for (int i = 0; i < u->allowed_n; i++)
+            if (!base_eq(u->allowed[i], kapp)) {
+                u_scpy(u->allowed[w], u->allowed[i], 64);
+                w++;
+            }
+        u->allowed_n = w;
+        if (allow) {
+            if (u->allowed_n >= MAX_ALLOW) return -1;
+            u_scpy(u->allowed[u->allowed_n], kapp, 64);
+            u->allowed_n++;
+        }
+        printk("[user] perm_set: '%s' %s '%s'\n", kuser,
+               allow ? "允许" : "拒绝", kapp);
+        return 0;
+    }
+
+    case SYS_perm_query: {
+        /* perm_query(user, app) -> 1=允许 0=拒绝 (uid0 恒允许) */
+        static char kuser[64], kapp[256];
+        if (copy_user_str(kuser, sizeof(kuser), (const char *)a1) < 0) return 0;
+        if (copy_user_str(kapp, sizeof(kapp), (const char *)a2) < 0) return 0;
+        user_t *u = user_find(kuser);
+        if (!u) return 0;
+        if (u->uid == 0) return 1;
+        for (int j = 0; j < u->allowed_n; j++)
+            if (u->allowed[j][0] == '*' || base_eq(u->allowed[j], kapp)) return 1;
+        return 0;
+    }
+
+    case SYS_ctrl_radius:
+        return wm_ctrl_radius((int)a1, (int)a2);
+
+    case SYS_ctrl_get_pos:
+        return wm_ctrl_get_pos((int)a1);
+
+    case SYS_ctrl_set_pos:
+        return wm_ctrl_set_pos((int)a1, (int)a2, (int)a3);
     }
     printk("[sched] unknown syscall nr=%d from pid %d\n", (int)nr,
            g_cur ? g_cur->pid : -1);
+    return -1;
+}
+
+/* 9a (8.23 续): 按 uid 查用户名 (wm 任务栏/开始菜单显示会话用户) */
+const char *user_name_by_uid(int uid) {
+    for (int i = 0; i < g_user_count; i++)
+        if (g_users[i].uid == uid) return g_users[i].name;
+    return 0;
+}
+
+/* 9a (8.23 续): 桌面进程的 uid (会话用户; 无桌面进程 -1)。
+ * wm 注销/关机权限检查用 (开始菜单底部按钮)。 */
+int proc_desktop_uid(void) {
+    for (int i = 0; i < MAX_PROC; i++) {
+        proc_t *p = &g_procs[i];
+        if (p->used && !p->exited && u_streq(p->name, "桌面") == 0)
+            return p->uid;
+    }
+    return -1;
+}
+
+/* 9a (8.23 续): 按进程名结束进程 (开始菜单"注销"杀桌面 -> idle 回登录)。
+ * 返回 0=杀到; -1=无此进程。 */
+int proc_kill_by_name(const char *name) {
+    for (int i = 0; i < MAX_PROC; i++) {
+        proc_t *p = &g_procs[i];
+        if (p->used && !p->exited && u_streq(p->name, name) == 0) {
+            p->exited = 1;
+            wm_close_owner_windows(p->pid);
+            printk("[proc] kill_by_name: '%s' (pid %d) -> 注销回登录\n",
+                   name, p->pid);
+            return 0;
+        }
+    }
     return -1;
 }
 

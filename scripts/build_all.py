@@ -87,6 +87,7 @@ APPS_FILES = [
     'initramfs/apps/登录.jky',            # 9a (8.23): 开机登录界面
     'initramfs/apps/锁屏.jky',            # 9a (8.23): 锁屏
     'initramfs/apps/用户管理.jky',         # 9a (8.23): 管理员用户管理
+    'initramfs/apps/UAC.jky',              # 9a (8.23 续): UAC 安全界面 (提权)
     'initramfs/etc/用户.jky',             # 9a (8.23): 用户表种子
     'initramfs/apps/记事本.jky',           # 阶段 8.7: 记事本 (宿主机自测也要用)
     'initramfs/apps/演示应用.jky',           # 阶段 8.8: .jui 加载演示
@@ -100,6 +101,7 @@ APPS_FILES = [
     'initramfs/apps/登录界面.jui',          # 9a (8.23): 登录/锁屏/用户管理界面
     'initramfs/apps/锁屏界面.jui',
     'initramfs/apps/用户管理界面.jui',
+    'initramfs/apps/UAC界面.jui',            # 9a 续: UAC 安全界面
     'initramfs/apps/设置.jky',               # 阶段 8.8: 设置应用
     'initramfs/apps/任务管理器.jky',           # 阶段 8.9: 任务管理器
     'initramfs/apps/终端.jky',               # 阶段 8.11: Linux 风格终端
@@ -177,6 +179,9 @@ echo "===== [宿主机自测 10 结束] ====="
 echo "===== [qithon 宿主机自测 11 (9a): 用户管理.jky] ====="
 ./qtest_host "../initramfs/apps/用户管理.jky"
 echo "===== [宿主机自测 11 结束] ====="
+echo "===== [qithon 宿主机自测 12 (9a): UAC.jky] ====="
+./qtest_host "../initramfs/apps/UAC.jky"
+echo "===== [宿主机自测 12 结束] ====="
 echo "===== [宿主机自测 4/4 结束] ====="
 
 echo "-- 阶段 8: 编译 .jky -> .qbc (AST 字节码, 不可读)"
@@ -192,6 +197,7 @@ echo "-- 阶段 8: 编译 .jky -> .qbc (AST 字节码, 不可读)"
 ./qtest_host "../initramfs/apps/登录.jky" --compile "../initramfs/apps/登录.qbc"
 ./qtest_host "../initramfs/apps/锁屏.jky" --compile "../initramfs/apps/锁屏.qbc"
 ./qtest_host "../initramfs/apps/用户管理.jky" --compile "../initramfs/apps/用户管理.qbc"
+./qtest_host "../initramfs/apps/UAC.jky" --compile "../initramfs/apps/UAC.qbc"
 echo APPS_BUILD_DONE
 '''
 

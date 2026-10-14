@@ -13,6 +13,7 @@
 #include "../drivers/ps2.h"
 #include "../drivers/virtio_gpu.h"  /* 8.21: 硬件光标 (激活时跳过软件光标) */
 #include "../proc/proc.h"  /* 阶段 8: proc_tick_total (状态栏时钟) */
+#include "../fs/ramfs.h"   /* 9a (8.23): 大开始菜单枚举 /apps/*.jkl */
 #include "../lib/print.h"
 #include "../lib/string.h"
 
@@ -72,6 +73,13 @@ static int g_ev_kind = 0;           /* 待报事件: 2=右键 3=空白点击; �
 static int g_ev_win = 0;           /* 命中窗口 0 基 (-1=无) */
 static int g_ev_x = 0, g_ev_y = 0; /* 按下时坐标 */
 static int g_press_empty = 0;       /* 左键按下落在无按钮处 (松开报 -3) */
+
+/* 9a (8.23): 图标拖动 —— 图标控件按下后移动超阈值转为拖动 (实时改控件 x/y);
+ * 未超阈值仍走原单击/双击链 (Windows 手感)。位置态: 内存 (进程退出/重建图标还原) */
+static wm_ctrl_t *g_icon_drag = 0;        /* 拖动中的图标控件 */
+static wm_window_t *g_icon_drag_win = 0;  /* 其窗口 (坐标换算) */
+static int g_icon_drag_sx = 0, g_icon_drag_sy = 0;   /* 按下起点 (屏) */
+static int g_icon_drag_cx = 0, g_icon_drag_cy = 0;   /* 按下时控件原位 */
 
 /* 阶段 8.2: 选中控件 (单击选中高亮, 1 基全局编号, 0=无) */
 static int g_sel_ctrl = 0;
@@ -476,59 +484,217 @@ static void wm_draw_sysmenu(void) {
  * 用户反馈"徽标摁不了的, 点不了的" —— 原来徽标只是画的装饰矩形, 无命中判定。
  * 复用 sysmenu 的浮窗/拾取模式; 菜单项 = 固定应用列表, 点击 proc_spawn_app
  * (内核态安全 spawn, 内部切 CR3)。渲染在 sysmenu 之后 = 永远最顶。 */
-#define STARTMENU_W   170
-#define STARTMENU_IH  30
-#define STARTMENU_N   6
-static const char *g_start_apps[STARTMENU_N] = {
-    "文件管理器", "文件查看器", "记事本", "终端", "任务管理器", "设置",
-};
-static const char *g_start_qbc[STARTMENU_N] = {
-    "/apps/文件管理器.qbc", "/apps/文件查看器.qbc", "/apps/记事本.qbc",
-    "/apps/终端.qbc", "/apps/任务管理器.qbc", "/apps/设置.qbc",
-};
-static int g_start_open = 0;   /* 开始菜单开/关 */
-static int g_start_x = 4, g_start_y = 0;
+/* 9a (8.23): 大开始菜单 —— 半屏面板, 动态枚举 /apps/*.jkl 快捷方式,
+ * 底部 锁定/注销/关机/用户管理; 应用项鼠标悬停 ~0.8s 自动打开 (用户钦点,
+ * 放大动画属后续批)。替代 8.15 的 170 宽小浮窗 (用户: "非常丑")。 */
+#define START_W        (fb_width() * 45 / 100)      /* ~半屏宽 */
+#define START_TOP_H    64                           /* 顶部栏 (NDNUTO + 用户名) */
+#define START_BOT_H    52                           /* 底部按钮栏 */
+#define START_CELL_W   200
+#define START_CELL_H   56
+#define START_COLS     2
+#define START_MAX_APPS 16                           /* 半屏两列上限 */
+#define START_HOVER_TICKS 80                         /* ~0.8s 悬停自动开 */
+typedef struct {
+    char name[24];        /* 图标名 (.jkl 去 suffix) */
+    char qbc[64];         /* 目标 .qbc 路径 (读 .jkl 内容) */
+    int  color;
+} start_app_t;
+static start_app_t g_start_list[START_MAX_APPS];
+static int g_start_apps_n = 0;
+static int g_start_open = 0;
+static int g_start_x = 4, g_start_y = 0, g_start_w = 0, g_start_h = 0;
+static int g_start_hov_idx = -1;        /* 当前悬停应用项 (-1=无) */
+static u64 g_start_hov_since = 0;       /* 悬停起始 tick */
 
+static int start_icon_color(const char *name) {
+    int n = 0;
+    while (name[n]) n++;
+    switch (n % 5) {
+        case 1: return 2254404;
+        case 2: return 6693478;
+        case 3: return 6702114;
+        case 4: return 4482594;
+        default: return 2245734;
+    }
+}
+/* 枚举 ramfs /apps/*.jkl -> g_start_list (名字 + 目标 + 色块) */
+static void startmenu_refresh(void) {
+    g_start_apps_n = 0;
+    int total = ramfs_dir_count("apps/");
+    for (int i = 0; i < total && g_start_apps_n < START_MAX_APPS; i++) {
+        char fn[64];
+        if (ramfs_dir_entry("apps/", i, fn, sizeof(fn)) <= 0) continue;
+        int l = 0;
+        while (fn[l]) l++;
+        if (l < 5) continue;
+        /* 后缀 .jkl? (fn[l-4..l-1]) */
+        if (fn[l-4] != '.' || fn[l-3] != 'j' || fn[l-2] != 'k' || fn[l-1] != 'l')
+            continue;
+        fn[l-4] = 0;                        /* 去后缀 = 图标名 */
+        start_app_t *a = &g_start_list[g_start_apps_n];
+        int k = 0;
+        while (fn[k] && k < 23) { a->name[k] = fn[k]; k++; }
+        a->name[k] = 0;
+        /* 读 /apps/<名>.jkl 内容 = 目标路径 */
+        char path[80];
+        int p = 0;
+        const char pre[] = "/apps/";
+        while (pre[p]) { path[p] = pre[p]; p++; }
+        for (k = 0; fn[k] && p < 78; k++) path[p++] = fn[k];
+        path[p] = 0;
+        path[p++] = '.'; path[p++] = 'j'; path[p++] = 'k'; path[p++] = 'l';
+        path[p] = 0;
+        const ramfs_entry_t *e = ramfs_lookup(path);
+        if (!e || !e->size) continue;
+        int m = 0;
+        const char *src = (const char *)e->data;
+        while (m < 62 && m < (int)e->size - 1 && src[m]) {
+            a->qbc[m] = src[m]; m++;
+        }
+        /* 去行尾换行 */
+        while (m > 0 && (a->qbc[m-1] == '\n' || a->qbc[m-1] == '\r')) m--;
+        a->qbc[m] = 0;
+        if (!m) continue;
+        a->color = start_icon_color(a->name);
+        g_start_apps_n++;
+    }
+}
 static void startmenu_close(void) {
-    if (g_start_open) { g_start_open = 0; wm_mark_dirty(); }
+    if (g_start_open) { g_start_open = 0; g_start_hov_idx = -1; wm_mark_dirty(); }
 }
 static void startmenu_open(void) {
+    startmenu_refresh();
     g_start_open = 1;
-    int mh = STARTMENU_N * STARTMENU_IH + 8;
-    g_start_x = 4;   /* 固定左下角 (徽标正上方, Windows 开始菜单习惯) */
-    g_start_y = fb_height() - WM_TASKBAR_H - mh;
+    g_start_w = START_W;
+    int rows = (g_start_apps_n + START_COLS - 1) / START_COLS;
+    if (rows < 3) rows = 3;
+    g_start_h = START_TOP_H + rows * START_CELL_H + START_BOT_H + 8;
+    g_start_x = 4;
+    g_start_y = fb_height() - WM_TASKBAR_H - g_start_h;
     if (g_start_y < 0) g_start_y = 0;
-    sysmenu_close();   /* 两个浮层不共存 */
+    g_start_hov_idx = -1;
+    sysmenu_close();
     wm_mark_dirty();
 }
-/* 点击菜单区 (坐标已知在菜单内): 按项 spawn 应用 */
-static void startmenu_pick(int my) {
-    int item = (my - g_start_y - 4) / STARTMENU_IH;
-    if (item < 0) item = 0;
-    if (item >= STARTMENU_N) item = STARTMENU_N - 1;
+/* 应用项命中 (-1=无); 索引 0..g_start_apps_n-1 */
+static int startmenu_hit_app(int mx, int my) {
+    int gx = mx - g_start_x - 8;
+    int gy = my - g_start_y - START_TOP_H;
+    if (gx < 0 || gy < 0) return -1;
+    int col = gx / START_CELL_W, row = gy / START_CELL_H;
+    if (col >= START_COLS) return -1;
+    int idx = row * START_COLS + col;
+    if (idx >= g_start_apps_n) return -1;
+    return idx;
+}
+/* 底部按钮区命中: 0=锁定 1=注销 2=关机 3=用户管理 (-1=无) */
+static int startmenu_hit_bot(int mx, int my) {
+    int by = g_start_y + g_start_h - START_BOT_H;
+    if (my < by || my >= g_start_y + g_start_h - 4 ||
+        mx < g_start_x + 8 || mx >= g_start_x + g_start_w - 8) return -1;
+    int bw = (g_start_w - 16) / 4;
+    int idx = (mx - g_start_x - 8) / bw;
+    return idx < 0 ? -1 : idx;
+}
+static void startmenu_launch(int idx) {
+    if (idx < 0 || idx >= g_start_apps_n) return;
     g_start_open = 0;
+    g_start_hov_idx = -1;
     wm_mark_dirty();
-    printk("[wm] 开始菜单: 启动 %s\n", g_start_apps[item]);
-    proc_spawn_app(g_start_qbc[item]);
+    printk("[wm] 开始菜单: 启动 %s\n", g_start_list[idx].name);
+    proc_spawn_app(g_start_list[idx].qbc);
 }
-/* 画开始菜单 (渲染管线最后, 在 sysmenu 之后) */
+static const char *g_start_bot[4] = { "锁定", "注销", "关机", "用户管理" };
+static void startmenu_bot_pick(int idx) {
+    g_start_open = 0;
+    g_start_hov_idx = -1;
+    wm_mark_dirty();
+    int uid = proc_desktop_uid();
+    if (idx == 0) {
+        proc_spawn_app("锁屏.qbc");
+    } else if (idx == 1) {
+        /* 注销: 结束桌面进程 -> idle hook 重启登录 (uid 延续链断开) */
+        extern int proc_kill_by_name(const char *name);
+        proc_kill_by_name("桌面");
+    } else if (idx == 2) {
+        if (uid != 0) { printk("[perm] deny shutdown uid=%d (开始菜单)\n", uid); return; }
+        printk("[user] shutdown (开始菜单)\n");
+        __asm__ volatile("cli");
+        for (;;) __asm__ volatile("hlt");
+    } else if (idx == 3) {
+        proc_spawn_app("用户管理.qbc");
+    }
+}
+/* 点击菜单区: 应用项启动 / 底部按钮执行; 区外关闭 */
+static void startmenu_pick(int mx, int my) {
+    int app = startmenu_hit_app(mx, my);
+    if (app >= 0) { startmenu_launch(app); return; }
+    int bot = startmenu_hit_bot(mx, my);
+    if (bot >= 0) { startmenu_bot_pick(bot); return; }
+    startmenu_close();
+}
+/* 悬停自动开: wm_sys_poll 每轮调 (菜单开着时); 同一项悬停超时 -> 启动 */
+static void startmenu_hover_check(void) {
+    if (!g_start_open) return;
+    int idx = startmenu_hit_app(g_mouse_x, g_mouse_y);
+    if (idx != g_start_hov_idx) {
+        g_start_hov_idx = idx;
+        g_start_hov_since = proc_tick_total();
+        if (idx >= 0) wm_mark_dirty();      /* 高亮变化重绘 */
+        return;
+    }
+    if (idx >= 0 && g_start_hov_since &&
+        proc_tick_total() - g_start_hov_since >= START_HOVER_TICKS) {
+        startmenu_launch(idx);              /* 悬停 ~0.8s 自动打开 */
+    }
+}
+/* 画大开始菜单 (渲染管线最后, sysmenu 之上) */
 static void wm_draw_startmenu(void) {
     if (!g_start_open) return;
-    int mw = STARTMENU_W, mh = STARTMENU_N * STARTMENU_IH + 8;
-    fb_draw_rect(g_start_x, g_start_y, mw, mh, 0xF4F4F4);
-    fb_draw_rect(g_start_x, g_start_y, mw, 1, 0x888888);
-    fb_draw_rect(g_start_x, g_start_y + mh - 1, mw, 1, 0x888888);
-    fb_draw_rect(g_start_x, g_start_y, 1, mh, 0x888888);
-    fb_draw_rect(g_start_x + mw - 1, g_start_y, 1, mh, 0x888888);
-    int mx = g_mouse_x, my = g_mouse_y;
-    for (int i = 0; i < STARTMENU_N; i++) {
-        int iy = g_start_y + 4 + i * STARTMENU_IH;
-        int hov = (mx >= g_start_x && mx < g_start_x + mw &&
-                   my >= iy && my < iy + STARTMENU_IH);
-        if (hov) fb_draw_rect(g_start_x + 2, iy, mw - 4, STARTMENU_IH, 0x3377CC);
-        font_draw_text_sz(g_start_x + 14, iy + (STARTMENU_IH - font_line_height(16)) / 2,
-                          g_start_apps[i], hov ? 0xFFFFFF : 0x333333,
-                          hov ? 0x3377CC : FB_TRANSPARENT, 16);
+    int mw = g_start_w, mh = g_start_h;
+    fb_draw_rect(g_start_x, g_start_y, mw, mh, 0x20202C);
+    fb_draw_rect(g_start_x, g_start_y, mw, 1, 0x4A90E2);
+    fb_draw_rect(g_start_x, g_start_y + mh - 1, mw, 1, 0x4A90E2);
+    fb_draw_rect(g_start_x, g_start_y, 1, mh, 0x4A90E2);
+    fb_draw_rect(g_start_x + mw - 1, g_start_y, 1, mh, 0x4A90E2);
+    /* 顶部栏: NDNUTO 大字 + 会话用户名 */
+    fb_draw_rect(g_start_x + 2, g_start_y + 2, mw - 4, START_TOP_H - 6, 0x3377CC);
+    font_draw_text_sz(g_start_x + 18, g_start_y + 16, "NDNUTO", 0xFFFFFF, 0x3377CC, 26);
+    {
+        int uid = proc_desktop_uid();
+        const char *un = user_name_by_uid(uid >= 0 ? uid : 0);
+        if (!un) un = "?";
+        font_draw_text_sz(g_start_x + mw - 160, g_start_y + 20, un, 0xFFFFFF, 0x3377CC, 18);
+    }
+    /* 应用网格: 两列大格 (色块 40 + 名字; 悬停高亮) */
+    for (int i = 0; i < g_start_apps_n; i++) {
+        int col = i % START_COLS, row = i / START_COLS;
+        int gx = g_start_x + 8 + col * START_CELL_W;
+        int gy = g_start_y + START_TOP_H + row * START_CELL_H;
+        int hov = (i == g_start_hov_idx);
+        if (hov) fb_draw_rect_round(gx, gy, START_CELL_W - 8, START_CELL_H - 8,
+                                    8, 0x3377CC);
+        else     fb_draw_rect_round(gx, gy, START_CELL_W - 8, START_CELL_H - 8,
+                                    8, 0x2A2A3E);
+        fb_draw_rect_round(gx + 8, gy + 8, 32, 32, 6, g_start_list[i].color);
+        font_draw_text_sz(gx + 48, gy + (START_CELL_H - 8 - font_line_height(16)) / 2,
+                          g_start_list[i].name, hov ? 0xFFFFFF : 0xDDDDDD,
+                          hov ? 0x3377CC : 0x2A2A3E, 16);
+    }
+    /* 底部按钮栏: 锁定/注销/关机/用户管理 (悬停高亮) */
+    int by = g_start_y + mh - START_BOT_H;
+    int bw = (mw - 16) / 4;
+    for (int i = 0; i < 4; i++) {
+        int bx = g_start_x + 8 + i * bw;
+        int hov = (g_mouse_x >= bx && g_mouse_x < bx + bw &&
+                   g_mouse_y >= by && g_mouse_y < by + START_BOT_H - 8);
+        fb_draw_rect_round(bx, by, bw - 6, START_BOT_H - 12, 8,
+                           hov ? 0x4A90E2 : 0x2A2A3E);
+        const char *t = g_start_bot[i];
+        int tw = font_text_width_sz(t, 16);
+        font_draw_text_sz(bx + (bw - 6 - tw) / 2, by + 8, t,
+                          0xFFFFFF, hov ? 0x4A90E2 : 0x2A2A3E, 16);
     }
 }
 
@@ -549,6 +715,45 @@ int wm_ctrl_hover(int ctrl_id) {
     int ly = g_mouse_y - w->y - off_y;
     return (lx >= c->x && lx < c->x + c->w &&
             ly >= c->y && ly < c->y + c->h) ? 1 : 0;
+}
+
+/* 9a (8.23): 控件圆角/位置读写 (SYS 73/75/76; qithon .jui radius 链 + 桌面布局) */
+static wm_ctrl_t *ctrl_by_id(int ctrl_id, wm_window_t **pwin, int *pcidx) {
+    if (ctrl_id < 1) return 0;
+    int widx = (ctrl_id - 1) / WM_MAX_CTRLS;
+    int cidx = (ctrl_id - 1) % WM_MAX_CTRLS;
+    if (widx < 0 || widx >= g_win_count) return 0;
+    wm_window_t *w = &g_windows[widx];
+    if (!w->visible || w->dead) return 0;
+    if (cidx < 0 || cidx >= w->ctrl_count) return 0;
+    if (pwin) *pwin = w;
+    if (pcidx) *pcidx = cidx;
+    return &w->ctrls[cidx];
+}
+int wm_ctrl_radius(int ctrl_id, int r) {
+    wm_ctrl_t *c = ctrl_by_id(ctrl_id, 0, 0);
+    if (!c) return -1;
+    c->radius = r;
+    wm_mark_dirty();
+    return 0;
+}
+long wm_ctrl_get_pos(int ctrl_id) {
+    wm_ctrl_t *c = ctrl_by_id(ctrl_id, 0, 0);
+    if (!c) return -1;
+    return (long)c->x | ((long)c->y << 12);
+}
+int wm_ctrl_set_pos(int ctrl_id, int x, int y) {
+    wm_window_t *w;
+    wm_ctrl_t *c = ctrl_by_id(ctrl_id, &w, 0);
+    if (!c || !w) return -1;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x > 4095) x = 4095;
+    if (y > 4095) y = 4095;
+    c->x = x;
+    c->y = y;
+    wm_mark_dirty();
+    return 0;
 }
 
 /* 8.17: 鼠标是否在某个可拉伸窗口的右下角缩放区 (18×18)。
@@ -677,12 +882,29 @@ static void draw_window(wm_window_t *win) {
             font_draw_text_sz(cx, cy, c->text, C_TEXT, FB_TRANSPARENT, px);
         } else if (c->type == WM_CTRL_BUTTON) {
             u32 bg = c->clicked ? C_BTN_CLICK : C_BTN_BG;
+            /* 9a (8.23): radius>0 圆角按钮 (JUI radius=N); 直角走原路径 */
+            if (c->radius > 0) {
+                fb_draw_rect_round(cx, cy, c->w, c->h, c->radius, bg);
+                /* 圆角边框: 上下横线内缩 r, 竖线不画角区 (简化描边) */
+                int r = c->radius;
+                if (r > c->w / 2) r = c->w / 2;
+                if (r > c->h / 2) r = c->h / 2;
+                for (int t = r; t < c->w - r; t++) {
+                    fb_put_pixel(cx + t, cy, C_WIN_BORDER);
+                    fb_put_pixel(cx + t, cy + c->h - 1, C_WIN_BORDER);
+                }
+                for (int t = r; t < c->h - r; t++) {
+                    fb_put_pixel(cx, cy + t, C_WIN_BORDER);
+                    fb_put_pixel(cx + c->w - 1, cy + t, C_WIN_BORDER);
+                }
+            } else {
             fb_draw_rect(cx, cy, c->w, c->h, bg);
             /* 边框 */
             fb_draw_rect(cx, cy, c->w, 1, C_WIN_BORDER);
             fb_draw_rect(cx, cy + c->h - 1, c->w, 1, C_WIN_BORDER);
             fb_draw_rect(cx, cy, 1, c->h, C_WIN_BORDER);
             fb_draw_rect(cx + c->w - 1, cy, 1, c->h, C_WIN_BORDER);
+            }
             /* 文字居中 */
             int tw = font_text_width_sz(c->text, px);
             int lh = font_line_height(px);
@@ -852,9 +1074,52 @@ void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
         return;
     }
 
-    /* 拖动中/缩放中的窗口优先处理 */
-    if (g_active && (g_active->dragging || g_active->resizing)) {
+    /* 9a (8.23): 图标拖动最优先 —— 按住中实时跟随 (与窗口拖动互斥:
+     * 图标按下时清了 win->dragging, 不会同时进) */
+    if (g_icon_drag) {
         if (btn & 1) {
+            if (g_icon_drag_win) {
+                /* 位置 = 原位 + (鼠标 - 起点), 客户区系 (减窗口偏移/标题栏) */
+                int nx = g_icon_drag_cx + (mx - g_icon_drag_sx) - g_icon_drag_win->x;
+                int ny = g_icon_drag_cy + (my - g_icon_drag_sy) -
+                         g_icon_drag_win->y -
+                         (g_icon_drag_win->plain ? 0 : WM_TITLE_H);
+                if (nx < 0) nx = 0;
+                if (ny < 0) ny = 0;
+                if (nx > g_icon_drag_win->w - 48) nx = g_icon_drag_win->w - 48;
+                if (ny > g_icon_drag_win->h - 80) ny = g_icon_drag_win->h - 80;
+                g_icon_drag->x = nx;
+                g_icon_drag->y = ny;
+                wm_mark_dirty();
+            }
+            return;
+        }
+        /* 松开: 位移 <6px = 原轻点 → 还原原位 + **不清 clicked 不 return**,
+         * 让后面的 released 段照常锁存点击 (qithon 事件链不断);
+         * ≥6px = 真拖动 → 清 clicked 吞掉本次点击 (防误开应用)。 */
+        {
+            int dx = mx < g_icon_drag_sx ? g_icon_drag_sx - mx : mx - g_icon_drag_sx;
+            int dy = my < g_icon_drag_sy ? g_icon_drag_sy - my : my - g_icon_drag_sy;
+            if (dx + dy >= 6) {
+                g_icon_drag->clicked = 0;   /* 拖过: 不触发点击 */
+                printk("[wm] 图标拖放: -> (%d,%d)\n",
+                       g_icon_drag->x, g_icon_drag->y);
+                g_icon_drag = 0;
+                g_icon_drag_win = 0;
+                wm_mark_dirty();
+                return;                     /* 有效拖动: 本次点击吞掉 */
+            }
+            /* 轻点: 跟随偏移归零 (clicked 保留给 released 段) */
+            g_icon_drag->x = g_icon_drag_cx;
+            g_icon_drag->y = g_icon_drag_cy;
+        }
+        g_icon_drag = 0;
+        g_icon_drag_win = 0;
+        /* fallthrough: 轻点 → 走下面的 released 锁存路径 */
+    }
+
+    /* 拖动中/缩放中的窗口优先处理 */
+    if (g_active && (g_active->dragging || g_active->resizing)) {        if (btn & 1) {
             if (g_active->dragging) {
                 /* 更新窗口位置 */
                 g_active->x = mx - g_active->drag_off_x;
@@ -901,13 +1166,11 @@ void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
             }
             return;
         }
-        /* 8.15: 开始菜单打开时最优先处理 (同 sysmenu 模式) ——
-         * 点菜单项 spawn 应用; 点徽标区 (hit_taskbar 会切换) 之外 = 关闭 */
+        /* 9a (8.23): 开始菜单打开时最优先处理 (大面板: 应用网格 + 底部按钮) */
         if (g_start_open) {
-            if (mx >= g_start_x && mx < g_start_x + STARTMENU_W &&
-                my >= g_start_y + 4 &&
-                my < g_start_y + 4 + STARTMENU_N * STARTMENU_IH) {
-                startmenu_pick(my);
+            if (mx >= g_start_x && mx < g_start_x + g_start_w &&
+                my >= g_start_y && my < g_start_y + g_start_h) {
+                startmenu_pick(mx, my);
             } else {
                 startmenu_close();
             }
@@ -959,6 +1222,13 @@ void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
                         c->clicked = 1;
                         hit_btn = 1;
                     }
+                    /* 9a: 命中图标 -> 开启拖动跟踪 (跟随/阈值判定见总入口段) */
+                    if (c->type == WM_CTRL_ICON && hit_ctrl(c, cxi, cyi)) {
+                        g_icon_drag = c;
+                        g_icon_drag_win = win;
+                        g_icon_drag_sx = mx; g_icon_drag_sy = my;
+                        g_icon_drag_cx = c->x; g_icon_drag_cy = c->y;
+                    }
                     /* 阶段 8.8: 点击输入框获焦点 (不算按钮命中) */
                     if (c->type == WM_CTRL_INPUT && hit_ctrl(c, cxi, cyi)) {
                         g_focus_input =
@@ -987,6 +1257,12 @@ void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
                 wm_ctrl_t *c = &win->ctrls[j];
                 if (is_clickable(c) && hit_ctrl(c, cxi, cyi)) {
                     c->clicked = 1; hit_btn = 1;
+                }
+                if (c->type == WM_CTRL_ICON && hit_ctrl(c, cxi, cyi)) {
+                    g_icon_drag = c;
+                    g_icon_drag_win = win;
+                    g_icon_drag_sx = mx; g_icon_drag_sy = my;
+                    g_icon_drag_cx = c->x; g_icon_drag_cy = c->y;
                 }
             }
             if (!hit_btn) { g_press_empty = 1; g_ev_win = i; g_ev_x = mx; g_ev_y = my; }
@@ -1155,6 +1431,15 @@ void wm_draw_taskbar(void) {
     fb_draw_rect(4, ty + 6, 70, WM_TASKBAR_H - 12,
                  g_start_open ? 0x4A90E2 : 0x3377CC);
     font_draw_text_sz(16, ty + 10, "NDNUTO", 0xFFFFFF, g_start_open ? 0x4A90E2 : 0x3377CC, 16);
+    /* 9a (8.23): 任务栏右侧时钟旁显示会话用户名 */
+    {
+        int uid = proc_desktop_uid();
+        const char *un = user_name_by_uid(uid >= 0 ? uid : 0);
+        if (!un) un = "?";
+        int uw = font_text_width_sz(un, 16);
+        font_draw_text_shadow(fb_width() - 10 - 86 - uw, ty + 10, un,
+                              0xFFFFFF, 0x000000, 16);
+    }
     /* 阶段 8.8: 窗口按钮 — 默认显示小图标方块, 鼠标悬停时展开显示名字
      * (Windows 风格: 平时只有图标, 悬停变长出名字) */
     int bx = 82;
@@ -1277,6 +1562,7 @@ long wm_sys_poll(long pid) {
     wm_handle_mouse(mx, my, btn, prev_btn);
     prev_btn = btn;
     if (g_active && g_active->dragging) g_dirty = 1;   /* 拖动中窗口在动 */
+    startmenu_hover_check();      /* 9a: 大开始菜单悬停 ~0.8s 自动开 (每轮) */
 
     if (moved || g_dirty) {
         /* 阶段 8.10 性能: 内容变化才全量渲染+flip; 鼠标移动只做箭头局部更新

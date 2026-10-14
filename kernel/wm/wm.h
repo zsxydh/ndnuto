@@ -31,6 +31,7 @@ typedef struct wm_ctrl {
     int  img_slot;            /* 阶段 8.8: 图片池槽号 (WM_CTRL_IMAGE) */
     int  img_w, img_h;        /* 阶段 8.8: 图片像素尺寸 */
     int  value, vmax;         /* 8.15: 滚动条当前值/最大值 (0..vmax) */
+    int  radius;              /* 9a (8.23): 圆角半径 (0=直角; .jui radius=N / ctrl_radius) */
     void (*on_click)(struct wm_ctrl *self);   /* 按钮回调 */
 } wm_ctrl_t;
 
@@ -48,6 +49,11 @@ int  wm_get_default_px(void);
 
 /* 阶段 8.8: 设窗口层级 (0=普通 1=壁纸置底 2=图标置顶) */
 void wm_set_layer(int win_idx, int layer);
+
+/* 9a (8.23): 控件几何/圆角 (SYS 73/75/76 -> qithon 取控件位置/移动控件/.jui radius) */
+int  wm_ctrl_radius(int ctrl_id, int r);          /* 0=成功 -1=无此控件 */
+long wm_ctrl_get_pos(int ctrl_id);                 /* x | y<<12; 越界 -1 */
+int  wm_ctrl_set_pos(int ctrl_id, int x, int y);  /* 0=成功 */
 
 typedef struct {
     int  x, y, w, h;          /* 窗口外框 (含标题栏) */

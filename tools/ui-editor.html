@@ -311,6 +311,20 @@ function showProps(skipRebuild){
       html += `<div class="prow"><label>文本</label><input id="p_text" value="${esc(c.text)}"></div>`;
     if(c.type==="button")
       html += `<div class="prow"><label>颜色</label><input id="p_color" type="color" value="#${c.color}"></div>`;
+    /* 9a (8.23): 圆角 —— 输入框 + 右侧滑条 双调 (用户: 输入框精确 + 滑条微调) */
+    if(c.type==="button")
+      html += `<div class="prow"><label>圆角</label>`+
+              `<input id="p_rad" type="number" min="0" max="32" value="${c.rad||0}" style="width:56px">`+
+              `<input id="p_rad_rng" type="range" min="0" max="32" value="${c.rad||0}" style="flex:1;margin-left:6px;min-width:80px"></div>`;
+    /* 9a (8.23): 图层下拉 (修复: 编辑器此前丢 layer 字段 —— 导出不写, 载入丢弃,
+       设置界面三板块层被吃); 沿用 设置.jky 的 导航/外观/关于 + 空=默认 */
+    if(c.type!=="scroll"&&c.type!=="image")
+      html += `<div class="prow"><label>图层</label><select id="p_layer">`+
+              `<option value=""${!c.layer?" selected":""}>（默认）</option>`+
+              `<option value="导航"${c.layer==="导航"?" selected":""}>导航</option>`+
+              `<option value="外观"${c.layer==="外观"?" selected":""}>外观</option>`+
+              `<option value="关于"${c.layer==="关于"?" selected":""}>关于</option>`+
+              `</select></div>`;
     if(c.type==="scroll")
       html += `<div class="prow"><label>最大值</label><input id="p_vmax" type="number" value="${c.vmax||10}"></div>`;
     if(c.type==="image")
@@ -322,14 +336,24 @@ function showProps(skipRebuild){
               代码里加载本界面: 为 窗口变量 连接界面("/apps/文件名.jui")<br>
               Delete 键删除选中控件</div>`;
     $("#propbox").innerHTML = html;
-    ["id","x","y","w","h","text","color","vmax"].forEach(k=>{
+    ["id","x","y","w","h","text","color","vmax","rad","layer"].forEach(k=>{
       const el = $("#p_"+k); if(!el) return;
       el.oninput = ()=>{
-        if(k==="id"||k==="text") c[k] = el.value;
+        if(k==="id"||k==="text"||k==="layer") c[k] = el.value;
         else if(k==="color") c.color = el.value.slice(1).toUpperCase();
+        else if(k==="rad") { c.rad = +el.value||0; const rg=$("#p_rad_rng"); if(rg) rg.value = c.rad; }
         else c[k] = +el.value;
+        if(k=="rad") renderCtrls();
+      };
+    });
+    { /* 滑条 -> 数值框 + 控件 (双调另一半) */
+      const rg = $("#p_rad_rng");
+      if(rg) rg.oninput = ()=>{
+        const n = +rg.value||0; c.rad = n;
+        const el = $("#p_rad"); if(el) el.value = n;
         renderCtrls();
       };
+    }
     });
   }
 }
@@ -404,7 +428,8 @@ function buildContainer(){
     let s = c.type + "|id=" + c.id + "|x=" + c.x + "|y=" + c.y +
             "|w=" + c.w + "|h=" + c.h;
     if(c.type==="button"||c.type==="label") s += "|text=" + esc(c.text);
-    if(c.type==="button") s += "|color=" + c.color;
+    if(c.type==="button") s += "|color=" + c.color + (c.rad ? "|radius=" + c.rad : "");
+    if(c.layer) s += "|layer=" + c.layer;   /* 9a: 图层 (导出不再丢) */
     if(c.type==="scroll") s += "|vmax=" + (c.vmax||10);
     if(c.asset) s += "|asset=" + c.asset;
     lines.push(s);
@@ -510,7 +535,8 @@ $("#loadFile").onchange = ev=>{
       } else {
         addCtl(parts[0], {
           id:kv.id, x:+kv.x||0, y:+kv.y||0, w:+kv.w||80, h:+kv.h||32,
-          text:kv.text||"", color:(kv.color||"3450D8").toUpperCase(),
+          layer:kv.layer||"", rad:+kv.radius||0, text:kv.text||"",
+          color:(kv.color||"3450D8").toUpperCase(),
           asset:kv.asset||""
         });
       }

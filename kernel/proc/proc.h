@@ -105,6 +105,16 @@
 #define SYS_allow_item    68 /* allow_item(idx, buf, len) -> 写入应用路径字节数 */
 #define SYS_shutdown      69 /* shutdown() -> 仅 uid0; cli+hlt 关机 */
 
+/* ---- 9a (8.23 续): UAC 提权 / 属性窗权限管理 / 控件几何 ---- */
+#define SYS_priv_spawn    70 /* priv_spawn(app, admin_pass) -> pid/-1; 验证管理员口令后
+                                 * 以 uid0 spawn (普通用户点未授权图标 -> UAC 链提权) */
+#define SYS_perm_set      71 /* perm_set(user, app, allow) -> 0/-1; 仅 uid0; 清单增/删 */
+#define SYS_perm_query    72 /* perm_query(user, app) -> 1=允许 0=拒绝 (属性窗按用户显示) */
+#define SYS_ctrl_radius   73 /* ctrl_radius(ctrl, r) 设控件圆角 (0=直角; .jui radius=N 链) */
+#define SYS_ctrl_get_pos  75 /* ctrl_get_pos(ctrl) -> x | y<<12 (控件几何查询) */
+#define SYS_ctrl_set_pos  76 /* ctrl_set_pos(ctrl, x, y) 移动控件 (桌面布局/图标定位) */
+#define SYS_disk_del     80 /* 9a (8.23 续): disk_del(name83) -> 0/-1 (UAC 清中转请求; 45~79 已占) */
+
 /* 内核 tick 计数 (wm.c 画时钟用) */
 u64 proc_tick_total(void);
 
@@ -161,5 +171,10 @@ int  proc_exit_to_desktop(void);
  * 行式 "uid:名:口令:可运行清单"; 运行时增删改在内存, 重启丢失, 9b 补持久化)。
  * 无种子文件时保底内置管理员 (uid 0 无口令全权限)。 */
 void user_init(const char *path);
+
+/* 9a (8.23 续): 按 uid 查用户名 (无则 0); 桌面进程 uid (无则 -1)。
+ * 供 wm 任务栏/开始菜单显示会话用户。 */
+const char *user_name_by_uid(int uid);
+int  proc_desktop_uid(void);
 
 #endif
