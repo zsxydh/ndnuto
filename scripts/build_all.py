@@ -84,7 +84,7 @@ APPS_FILES = [
     'initramfs/apps/文件管理器.jky',     # 阶段 6: 文件管理器 (宿主机自测也要用)
     'initramfs/apps/文件查看器.jky',     # 阶段 8: 文件查看器
     'initramfs/apps/UAC.jky',              # 9a (8.23 续): UAC 安全界面 (提权)
-    'initramfs/apps/开机锁屏.jky',        # 8.23d: 开机锁屏壁纸 (空格/鼠标划动唤醒) -> 登录
+    'initramfs/apps/开机锁屏.jky',
     'initramfs/apps/桌面.jky',           # 阶段 8 桌面 (安全模式下拉起链需要)
     'initramfs/apps/登录.jky',            # 9a (8.23): 开机登录界面
     'initramfs/apps/锁屏.jky',            # 9a (8.23): 锁屏
@@ -204,6 +204,7 @@ echo "-- 阶段 8: 编译 .jky -> .qbc (AST 字节码, 不可读)"
 ./qtest_host "../initramfs/apps/用户管理.jky" --compile "../initramfs/apps/用户管理.qbc"
 ./qtest_host "../initramfs/apps/UAC.jky" --compile "../initramfs/apps/UAC.qbc"
 ./qtest_host "../initramfs/apps/开机锁屏.jky" --compile "../initramfs/apps/开机锁屏.qbc"
+
 echo APPS_BUILD_DONE
 '''
 
@@ -638,3 +639,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+

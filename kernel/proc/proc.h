@@ -118,6 +118,8 @@
                               * 全屏纯黑 + 任务栏/壁纸/浮层隐藏 + 仅属主进程窗口可操作可显示;
                               * 属主=调用进程 (拉起它的 UAC/锁屏专属, 关闭即复原) */
 #define SYS_mouse_pos    78 /* 8.23d: mouse_pos() -> x | y<<12 (锁屏壁纸检测鼠标划动) */
+#define SYS_sleep_ms     79 /* 8.23f: sleep_ms(ms) —— hlt 到点+每 tick 查 need_resched;
+                              * 根治全速空转烧宿主 CPU (壁纸 107% 卡顿/稍等(ms) 忙轮询) */
 
 /* 内核 tick 计数 (wm.c 画时钟用) */
 u64 proc_tick_total(void);

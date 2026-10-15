@@ -1486,6 +1486,8 @@ enum { NA_LEN, NA_TYPE, NA_TOINT, NA_TOFLOAT, NA_TOSTR, NA_TOBOOL, NA_RAND,
     NA_PRIVSPAWN, NA_PERMSET, NA_PERMQUERY, NA_CTRLPOS, NA_CTRLMOVE,
     /* 8.23d: 安全模式 + 鼠标位置 (UAC/锁屏共用) */
     NA_SECURE, NA_MPOS,
+    /* 8.23f: 真睡 (锁屏唤醒循环/待应用循环用, 根治忙轮询) */
+    NA_SLEEPM,
     NAT_COUNT };
 static const char *NATS[NAT_COUNT] = {
     "长度", "类型", "转整数", "转浮点数", "转字符串", "转布尔值",
@@ -1512,6 +1514,7 @@ static const char *NATS[NAT_COUNT] = {
     "取可运行数", "取可运行应用", "关机",
     "提权启动", "改权限", "查权限", "取控件位置", "移动控件",
     "安全模式", "取鼠标位置",
+    "等待",
 };
 
 /* 阶段 8.1 前置声明: 窗口级事件绑定表 (定义见 GUI 支撑区) + 点击绑定清理
@@ -1578,6 +1581,7 @@ static long q_ctrl_get_pos(long ctrl);
 static long q_ctrl_set_pos(long ctrl, long x, long y);
 static long q_secure_mode(long on);   /* 8.23d: UAC/锁屏安全模式 */
 static long q_mouse_pos(void);        /* 8.23d: 鼠标位置 (锁屏划动检测) */
+static long q_sleep_ms(long ms);      /* 8.23f: 真睡 (根治忙轮询) */
 /* 注: 规范原名『幂运算』以保留字『幂』开头, 词法无法作标识符, 故更名『求幂』 */
 
 static u64 g_rand;
@@ -1760,10 +1764,19 @@ static qval native_exec(int id, qval *argv, int argc, u32 line) {
         q_exit(0);   /* 正常退出: 全部退出后内核重启文件管理器 */
     case NA_DESK:
         q_exit(1);   /* 回到桌面: 内核走阶段 4 窗口演示循环 */
-    case NA_YIELD:
-        /* 阶段 8: 稍等() 让出 CPU (桌面等待子进程时不再轮询, 把输入让给应用) */
-        q_yield();
+    case NA_YIELD: {
+        /* 8.23f 语义升级: 稍等(毫秒) —— 带>0 参数时真睡 (hlt), 否则纯 yield。
+         * 历史上参数被无视 → 所有 稍等(N) 循环全速忙轮询烧满 vCPU
+         * (壁纸 107% 卡顿根因); 升级后存量脚本一律受益。 */
+        if (argc >= 1 && ival_of(argv[0]) > 0) {
+            long m = ival_of(argv[0]);
+            if (m > 1000) m = 1000;
+            q_sleep_ms(m);
+        } else {
+            q_yield();
+        }
         return qnone();
+    }
     case NA_SPAWN: {
         /* 阶段 8: 启动应用(脚本路径) -> 新进程 pid (0=失败); 尾部空白剔除 */
         if (argc != 1) q_fail("运行错误", "『启动应用』需要 1 个参数", line);
@@ -2078,6 +2091,14 @@ static qval native_exec(int id, qval *argv, int argc, u32 line) {
     case NA_MPOS: {
         /* 取鼠标位置() -> x|y<<12 (锁屏壁纸检测鼠标划动唤醒) */
         return qint(q_mouse_pos());
+    }
+    case NA_SLEEPM: {
+        /* 等待(毫秒) —— 真睡 8.23f; 上限 5000ms 防脚本笔误卡死 */
+        if (argc != 1) q_fail("运行错误", "『等待』需要 1 个参数 (毫秒)", line);
+        long m = ival_of(argv[0]);
+        if (m < 0) m = 0;
+        if (m > 5000) m = 5000;
+        return qint(q_sleep_ms(m));
     }
     }
     q_fail("运行错误", "未知的内建函数", line);
@@ -3064,8 +3085,7 @@ static void qbc_fixup_offsets_to_ptrs(void) {
 #define SYS_disk_del     80         /* 9a 续: disk_del(name) (UAC 清请求; 45=win_input 已占) */
 #define SYS_secure_mode  77         /* 8.23d: secure_mode(1/0) UAC/锁屏安全模式 */
 #define SYS_mouse_pos    78         /* 8.23d: mouse_pos() -> x|y<<12 */
-#define SYS_secure_mode  77         /* 8.23d: secure_mode(1/0) UAC/锁屏安全模式 */
-#define SYS_mouse_pos    78         /* 8.23d: mouse_pos() -> x|y<<12 */
+#define SYS_sleep_ms     79         /* 8.23f: sleep_ms(ms) hlt 真睡 (根治忙轮询烧 CPU) */
 #define SYS_win_input    45         /* 8.8: 输入框控件 */
 #define SYS_win_image    46         /* 8.8: 图片控件 */
 #define SYS_win_gettext  47
@@ -3297,6 +3317,9 @@ static long q_secure_mode(long on) {
 }
 static long q_mouse_pos(void) {
     return sys3(SYS_mouse_pos, 0, 0, 0);
+}
+static long q_sleep_ms(long ms) {
+    return sys3(SYS_sleep_ms, ms, 0, 0);
 }
 
 /* 阶段 8.9: 任务管理器桥 */
@@ -3545,6 +3568,9 @@ static long q_mouse_pos(void) {        /* 8.23d: host 桩 (静默: 锁屏自测�
     return 512 | (384L << 12);
 }
 static long q_key_poll_silent(void) { return 0; }
+static long q_sleep_ms(long ms) {     /* 8.23f: host 桩 (静默防刷屏; 宿主无需真睡) */
+    (void)ms; return 0;
+}
 static long q_gui_create(const char *utf8, int w, int h) {
     printf("[gui] 创建窗口 '%s' (%dx%d)\n", utf8, w, h);
     host_ctrl_seq = 0;
