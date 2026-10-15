@@ -1646,7 +1646,13 @@ long wm_sys_poll(long pid) {
          * MOVE(纯移动)/UPDATE(形状切换) 小命令; VMware/GOP 恒走软件路径。 */
         int hw_cur = virtio_gpu_hw_cursor_active();
         if (fb_can_flip()) {
-            if (g_dirty) {
+            if (g_dirty || g_secure_mode) {
+                /* 8.23m: 安全模式下纯移动也整帧重画 —— 局部 restore 会把
+                 * 脏帧清屏前存下的旧背景像素回贴到纯黑屏上 = 光标拖尾
+                 * (用户实报: 鼠标左边老是拖、等下才消)。开销可忽略(锁屏场景)。 */
+                if (g_secure_mode && !g_dirty && !hw_cur && cmx >= 0) {
+                    fb_draw_rect(cmx, cmy, 32, 32, 0x101010);
+                }
                 g_dirty = 0;
                 fb_set_target(fb_offscreen());
                 if (g_secure_mode) {
@@ -1669,8 +1675,8 @@ long wm_sys_poll(long pid) {
                 }
                 fb_flip();            /* 整屏拷回真实屏, 旧箭头一并覆盖 */
                 fb_set_target(0);
-            } else if (!hw_cur && cmx >= 0) {
-                fb_restore_rect(cmx, cmy, 32, 32, cursor_bg);  /* 擦旧箭头(局部) */
+            } else if (!hw_cur && cmx >= 0 && !g_secure_mode) {
+                fb_restore_rect(cmx, cmy, 32, 32, cursor_bg);  /* 擦旧箭头(局部; secure 走整帧) */
             }
             if (hw_cur) {
                 virtio_gpu_cursor_update(mx, my, wm_mouse_on_grip());
@@ -1685,9 +1691,11 @@ long wm_sys_poll(long pid) {
             }
         } else {
             /* 非双缓冲回退: 原路径 (直写 fb) */
-            if (!hw_cur && cmx >= 0)
+            if (!hw_cur && cmx >= 0 && !g_secure_mode)
                 fb_restore_rect(cmx, cmy, 32, 32, cursor_bg);
-            if (g_dirty) {
+            if (g_secure_mode && !hw_cur && cmx >= 0)  /* 8.23m: 拖尾修复 (回退路径) */
+                fb_draw_rect(cmx, cmy, 32, 32, 0x101010);
+            if (g_dirty || g_secure_mode) {
                 g_dirty = 0;
                 if (g_secure_mode) {
                     /* 8.23d 安全模式: 纯黑整屏 + 仅属主窗口 (回退路径) */

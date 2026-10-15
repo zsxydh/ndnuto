@@ -527,8 +527,23 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
         g_cur->exited = 1;
         g_cur->used = 0;
         wm_close_owner_windows(oldpid);   /* 旧映像窗口收尸 */
-        printk("[proc] exec: pid %d ('%s') -> '%s' arg='%s'\n",
-               oldpid, g_cur->name, kpath, ai ? karg : "");
+        /* 8.23m: 进程名 = arg basename (与 SYS_spawn 同型) —— 此前 exec 从不改名
+         * (恒 'qithon'), 任务栏 proc_desktop_uid() 按名'桌面'找不到 -> fallback
+         * 管理员 (实机实锤: 登录访客右下角显示管理员)。 */
+        if (ai) {
+            const char *base = karg;
+            for (const char *q = karg; *q; q++) if (*q == '/') base = q + 1;
+            int bi = 0;
+            while (base[bi] && base[bi] != '.') {
+                if (bi < 23) tgt->name[bi] = base[bi];
+                bi++;
+            }
+            if (bi > 23) bi = 23;
+            tgt->name[bi] = 0;
+        }
+        printk("[proc] exec: pid %d ('%s') -> '%s' arg='%s' [新名=%s 新uid=%d]\n",
+               oldpid, g_cur->name, kpath, ai ? karg : "",
+               tgt->name, tgt->uid);
         switch_to(tgt);
         return 0;   /* 汇编按 g_cur_ksp_saved 恢复新进程首跳现场 */
     }
