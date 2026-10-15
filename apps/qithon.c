@@ -1765,16 +1765,11 @@ static qval native_exec(int id, qval *argv, int argc, u32 line) {
     case NA_DESK:
         q_exit(1);   /* 回到桌面: 内核走阶段 4 窗口演示循环 */
     case NA_YIELD: {
-        /* 8.23f 语义升级: 稍等(毫秒) —— 带>0 参数时真睡 (hlt), 否则纯 yield。
-         * 历史上参数被无视 → 所有 稍等(N) 循环全速忙轮询烧满 vCPU
-         * (壁纸 107% 卡顿根因); 升级后存量脚本一律受益。 */
-        if (argc >= 1 && ival_of(argv[0]) > 0) {
-            long m = ival_of(argv[0]);
-            if (m > 1000) m = 1000;
-            q_sleep_ms(m);
-        } else {
-            q_yield();
-        }
+        /* 8.23o 回退: 参数忽略, 恒纯 yield —— SYS_sleep_ms 的 hlt 首睡不醒
+         * (8.23h 专项未修) 会炸掉所有带参 稍等 的存量脚本 (UAC.jky
+         * 稍等(60)/用户管理 稍等(300) 提权或退弹后整机死睡)。修好再启用。 */
+        (void)argc; (void)argv;
+        q_yield();
         return qnone();
     }
     case NA_SPAWN: {

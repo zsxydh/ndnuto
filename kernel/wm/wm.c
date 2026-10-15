@@ -1656,8 +1656,14 @@ long wm_sys_poll(long pid) {
                 g_dirty = 0;
                 fb_set_target(fb_offscreen());
                 if (g_secure_mode) {
-                    /* 8.23d 安全模式: 纯黑整屏 + 仅属主窗口; 任务栏/浮层/其他窗口全不画 */
+                    /* 8.23d 安全模式: 纯黑整屏 + 仅属主窗口; 任务栏/浮层/其他窗口全不画
+                     * 8.23p: 画锁屏提示 (内核直绘; 锁屏脚本无窗口 qithon 无 显示 循环) */
                     fb_clear(0x101010);
+                    font_draw_text_sz(fb_width() / 2 - 60, fb_height() / 2 - 90,
+                                      "NDNUTO", 0xEAEAEA, 0x101010, 32);
+                    font_draw_text_sz(fb_width() / 2 - 150, fb_height() / 2 + 120,
+                                      "▲ 上滑打开锁屏 · 或按任意键 ▲",
+                                      0x9AB0D0, 0x101010, 16);
                     for (int i = 0; i < g_win_count; i++) {
                         wm_window_t *w = &g_windows[i];
                         if (!w->visible || w->dead || w->minimized) continue;
