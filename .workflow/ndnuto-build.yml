@@ -1,0 +1,31 @@
+version: '1.0'
+name: ndnuto-build
+displayName: NDNUTO 系统构建
+
+# 触发: 手动 (省额度: 单仓库免费 200 分钟/月, 一次构建约 3 分钟)
+# + tag (打 tag 时自动出发布版)
+triggers:
+  push:
+    tags:
+      prefix:
+        - v
+
+variables:
+  RELEASE: 'true'
+
+stages:
+  - stage: build
+    displayName: 编译 + 打包 ISO
+    strategy: fast
+    trigger: auto
+    steps:
+      - step: build@golang
+        name: build_iso
+        displayName: NDNUTO 全量构建
+        golangVersion: 1.16
+        commands:
+          - bash scripts/build_ci.sh
+        artifacts:
+          - name: BUILD_ARTIFACT
+            path:
+              - ./dist

@@ -50,5 +50,4 @@ Desktop.ini
 pagefile.sys
 
 # 阶段 7: 构建时拷入的字体 (不提交, 见 build_all.py)
-initramfs/boot/font.ttf
 nul
