@@ -567,18 +567,21 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
         return (long)g_tick_total;
 
     case SYS_yield: {
-        /* 10-16: 安全模式 (锁屏) 下的渲染触发点。
-         * 开机锁屏.jky 的等待循环只有 稍等() (本 syscall), 不调用 win_poll,
-         * 而 wm_sys_poll 是全内核唯一的渲染入口 —— 不补这一下, 锁屏壁纸
-         * 上画的时钟就永远停在开机那一刻。
-         * 仅在 wm_secure_active() 时生效 (普通桌面应用走自己的 win_poll)。
-         * 节流到 10 tick (~10Hz): 锁屏的光标/时钟全靠这条路径刷新,
-         * 1Hz 会让光标一秒才挪一次 (用户体感=拖尾/卡死); 10Hz 下整帧
-         * (blit+flip≈几 ms) 只占约 3% CPU, 可接受。 */
-        if (wm_secure_active()) {
+        /* 10-16: 安全模式 (锁屏) 下的渲染触发点——锁屏.jky 等待循环只有
+         * 稍等() (本 syscall), 不调用 win_poll; wm_sys_poll 是全内核唯一
+         * 渲染入口, 不补这一下锁屏壁纸时钟就停在开机那一刻。
+         * 10-17 两处修正 (键盘 2~3 秒一卡 + 登录窗口错画在壁纸上):
+         *   1) wm_secure_owner_windowless(): 只有"无窗口锁屏"才走此钩子。
+         *      登录/UAC 等有自己窗口的应用走正常 win_poll 渲染, 此前
+         *      条件过宽导致双渲染管线互踩 (yield 钩子整屏 blit 壁纸把
+         *      属主窗口的正常窗口响应/键盘轮询全挤塌)。
+         *   2) 节流 10->30 tick (~3Hz): 时钟秒针 1Hz、光标本机流畅要求
+         *      不高; 10Hz 时整屏 wp_blit(3MB)+flip 每秒 10 次, 在内核
+         *      CR3 下抢占了本该轮询键盘的时间片。 */
+        if (wm_secure_owner_windowless()) {
             static u64 sec_last_tick = 0;
             u64 now = g_tick_total;
-            if (sec_last_tick == 0 || (s64)(now - sec_last_tick) >= 10) {
+            if (sec_last_tick == 0 || (s64)(now - sec_last_tick) >= 30) {
                 sec_last_tick = now;
                 u64 saved_cr3 = read_cr3();
                 wr_cr3(g_kernel_cr3);

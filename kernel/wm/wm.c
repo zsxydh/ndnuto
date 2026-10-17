@@ -792,6 +792,19 @@ int wm_secure_mode(int on, int owner_pid) {
     return 0;
 }
 int wm_secure_active(void) { return g_secure_mode; }
+/* 10-17: 安全属主(锁屏/UAC/登录拉起者)是否自己有可见窗口。
+ * SYS_yield 渲染钩子只服务"无窗口锁屏"—— 登录界面有自己的窗口走正常
+ * win_poll 渲染, 若 yield 钩子也整屏 blit 壁纸 = 双渲染管线互踩
+ * (键盘轮询被 3MB blit 挤爆 -> 按键 2~3 秒一次的根因之一)。 */
+int wm_secure_owner_windowless(void) {
+    if (!g_secure_mode) return 0;
+    for (int i = 0; i < g_win_count; i++) {
+        wm_window_t *w = &g_windows[i];
+        if (w->dead || w->minimized) continue;
+        if (w->owner_pid == g_secure_pid) return 0;   /* 有窗口: 不是锁屏态 */
+    }
+    return 1;
+}
 int wm_secure_owner(void) { return g_secure_pid; }
 /* 8.23d: 鼠标实时位置 (锁屏壁纸划动检测; SYS_mouse_pos) */
 long wm_mouse_pos(void) {
@@ -1665,18 +1678,21 @@ long wm_sys_poll(long pid) {
                 fb_set_target(fb_offscreen());
                 if (g_secure_mode) {
                     /* 8.23d 安全模式: 仅属主窗口; 任务栏/浮层/其他窗口全不画
-                     * 8.23p: 画锁屏提示 (内核直绘; 锁屏脚本无窗口 qithon 无 显示 循环)
-                     * 10-16: 纯黑换成真实 JPEG 壁纸 (wp_blit 内部已铺黑底兜底)
-                     *        + 时钟/日期压在壁纸上 */
-                    wp_blit();
-                    wp_draw_clock();
-                    /* 壁纸是照片, 底色不定 —— 提示文字改带阴影版本
-                     * (font.c 8.15 专为"白字压壁纸看不清"加的), 任意背景可读 */
-                    font_draw_text_shadow(fb_width() / 2 - 60, fb_height() / 2 - 90,
-                                          "NDNUTO", 0xF2F6FA, 0x000000, 32);
-                    font_draw_text_shadow(fb_width() / 2 - 150, fb_height() / 2 + 120,
-                                          "▲ 上滑打开锁屏 · 或按任意键 ▲",
-                                          0xB8CCE8, 0x000000, 16);
+                     * 10-17 两态分流 (用户: "登录界面跑到壁纸上面去了"):
+                     *   - 锁屏态 (属主无窗口): JPEG 壁纸 + 时钟 + 上滑提示
+                     *   - 有窗口态 (登录/UAC): 暗黑纯底 + 居中属主窗口,
+                     *     不再画壁纸 (登录窗口"浮在壁纸上"观感即源于此) */
+                    if (wm_secure_owner_windowless()) {
+                        wp_blit();
+                        wp_draw_clock();
+                        font_draw_text_shadow(fb_width() / 2 - 60, fb_height() / 2 - 90,
+                                              "NDNUTO", 0xF2F6FA, 0x000000, 32);
+                        font_draw_text_shadow(fb_width() / 2 - 150, fb_height() / 2 + 120,
+                                              "▲ 按住鼠标向上滑 · 或按任意键 ▲",
+                                              0xB8CCE8, 0x000000, 16);
+                    } else {
+                        fb_clear(0x181828);   /* 登录/UAC 暗蓝黑底 */
+                    }
                     for (int i = 0; i < g_win_count; i++) {
                         wm_window_t *w = &g_windows[i];
                         if (!w->visible || w->dead || w->minimized) continue;
@@ -1719,9 +1735,13 @@ long wm_sys_poll(long pid) {
                 g_dirty = 0;
                 if (g_secure_mode) {
                     /* 8.23d 安全模式: 仅属主窗口 (回退路径, 无双缓冲)
-                     * 10-16: 同上, 纯黑换成真实 JPEG 壁纸 + 时钟 */
-                    wp_blit();
-                    wp_draw_clock();
+                     * 10-17: 同主路径两态分流 (锁屏=壁纸+时钟 / 有窗口=暗底) */
+                    if (wm_secure_owner_windowless()) {
+                        wp_blit();
+                        wp_draw_clock();
+                    } else {
+                        fb_clear(0x181828);
+                    }
                     for (int i = 0; i < g_win_count; i++) {
                         wm_window_t *w = &g_windows[i];
                         if (!w->visible || w->dead || w->minimized) continue;
