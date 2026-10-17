@@ -63,7 +63,11 @@ def main():
         QEMU_EXE,
         '-machine', 'pc',
         '-m', '1024M',
-        '-display', 'none' if not args.show else 'gtk',
+        # 8.21 决策同步: 目视模式用 SDL 而非 GTK。
+        # GTK 前端非整数缩放有鼠标抓取坐标换算 bug (指针弹飞/挂角, 用户实报),
+        # 会让 guest 收到的鼠标坐标恒定不动 —— 锁屏"上滑解锁"因此永远触发不了。
+        # SDL 窗口 1:1 规避 (与 scripts/qemu_capture.py 保持一致)。
+        '-display', 'none' if not args.show else 'sdl',
         '-drive', 'if=pflash,format=raw,file=%s,readonly=on' % OVMF_CODE,
         '-drive', 'if=pflash,format=raw,file=qemu_vars.fd',
         '-cdrom', args.iso,

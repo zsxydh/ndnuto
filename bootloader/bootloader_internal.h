@@ -65,7 +65,7 @@ int loader_load_kernel(u64 *out_entry_virt,
  * *out_size = 实际字节数 */
 int loader_load_initramfs(u64 load_phys, u64 max_size, u64 *out_size);
 
-/* 8.22: 枚举所有启动卷, 读任意文件到 0x2000000 临时缓冲 (原地只读)
+/* 8.22: 枚举所有启动卷, 读任意文件到 0x4000000 临时缓冲 (原地只读; 10-16 起在 64MB)
  * 返回 0 = OK, 1 = 无 FS, 2 = 所有卷找不到; *out_buf 指向临时缓冲 */
 int loader_read_file_inplace(const char *path, u8 **out_buf, u64 *out_size);
 

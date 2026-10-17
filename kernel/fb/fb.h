@@ -41,6 +41,10 @@ void fb_draw_cursor_nwse(int x, int y, u32 rgb);    /* 8.17: ↖↘ 双向箭头
  * 用于渲染 .cur 提取的光标形状 (beam 等) */
 void fb_draw_bitmap(int x, int y, const u32 *px, int w, int h);
 
+/* 10-16: RGB32 位图整块贴图 (锁屏壁纸; 每行 w 个 0x00RRGGBB, 行距 = w)
+ * 逐像素按 GOP 像素格式打包, 尊重 fb_set_target 重定向, 越界自动裁剪。 */
+void fb_blit_rgb32(int x, int y, const u32 *rgb, int w, int h);
+
 /* ---- 矩形背景保存/恢复 (鼠标层渲染用) ----
  * buf 由调用者提供, 大小 = w*h 个 u32
  * 保存的是原始帧缓冲值 (已按 GOP 格式打包), 恢复时原样写回

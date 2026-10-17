@@ -380,5 +380,30 @@ void fb_draw_bitmap(int x, int y, const u32 *px, int w, int h) {
         }
 }
 
+/* ---- 10-16: RGB32 位图整块贴图 (锁屏壁纸) ----
+ * rgb 每行 w 个 0x00RRGGBB, 共 h 行 (行距 = w, 无额外 padding)。
+ * 逐像素过 pack_rgb 按 g_fb_fmt 打包; 尊重 g_target (双缓冲时画离屏,
+ * 由 fb_flip 统一上屏); 越界部分按 fb 边界裁剪。 */
+void fb_blit_rgb32(int x, int y, const u32 *rgb, int w, int h) {
+    if (!g_fb || !rgb || w <= 0 || h <= 0) return;
+
+    int x1 = x, y1 = y, x2 = x + w, y2 = y + h;
+    int sx0 = 0, sy0 = 0;                 /* 源图内偏移 (负起点裁剪) */
+    if (x1 < 0) { sx0 = -x1; x1 = 0; }
+    if (y1 < 0) { sy0 = -y1; y1 = 0; }
+    if (x2 > g_fb_w) x2 = g_fb_w;
+    if (y2 > g_fb_h) y2 = g_fb_h;
+    if (x1 >= x2 || y1 >= y2) return;
+
+    u32 *dst = g_target ? g_target : g_fb;
+    if (!g_target) fb_dirty(x1, y1, x2 - x1, y2 - y1);   /* 8.20: 直写累积脏盒 */
+    for (int r = y1; r < y2; r++) {
+        const u32 *s = rgb + (u64)(sy0 + (r - y1)) * (u64)w + (u64)sx0;
+        u32 *d = dst + (u64)r * (u64)g_fb_pitch_px + (u64)x1;
+        for (int c = x1; c < x2; c++)
+            *d++ = pack_rgb(*s++);
+    }
+}
+
 int fb_width(void)  { return g_fb_w; }
 int fb_height(void) { return g_fb_h; }

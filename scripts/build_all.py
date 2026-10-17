@@ -48,6 +48,12 @@ KERNEL_FILES = [
     'kernel/fb/font.c',
     'kernel/fb/font.h',
     'kernel/fb/hzk16.h',
+    'kernel/fb/jpeg.c',             # 10-16: baseline JPEG 解码器 (锁屏壁纸, 从 bootloader 移植)
+    'kernel/fb/jpeg.h',
+    'kernel/fb/wallpaper.c',        # 10-16: 锁屏壁纸 (解码 + 贴图 + 时钟)
+    'kernel/fb/wallpaper.h',
+    'kernel/drivers/rtc.c',         # 10-16: CMOS RTC (锁屏时钟)
+    'kernel/drivers/rtc.h',
     'kernel/fb/beam_data.h',
     'kernel/drivers/ps2.c',
     'kernel/drivers/ps2.h',
@@ -305,12 +311,21 @@ OBJS=""
 compile() {
   local src="$1"
   local obj="${src%.*}.o"
+  local extra=""
+  # 10-16: 内核全程不保存/恢复 FPU (x87/SSE) 上下文 —— 踩坏用户态 xmm 的隐患。
+  # (实测既有内核 font.o=263 / isr.o=96 / wm.o=40 ... 已含大量 SSE, 属存量问题;
+  #  这里至少保证本次新增的解码/壁纸代码不新增 SSE。)
+  # jpeg.c / wallpaper.c 在 -O2 下会被 gcc 自动向量化出 pxor/movaps/movups/paddb,
+  # 故这两个文件单独禁向量寄存器 (实测加后 SSE 数 11->0 / 4->0, 产物字节一致)。
+  if [[ "$src" == "fb/jpeg.c" || "$src" == "fb/wallpaper.c" ]]; then
+    extra="-mgeneral-regs-only"
+  fi
   if [[ "$src" == *.S ]] || [[ "$src" == *.s ]]; then
     echo "-- nasm $src -> $obj"
     nasm -f elf64 "$src" -o "$obj"
   else
     echo "-- $CC $src -> $obj"
-    $CC $CFLAGS -c "$src" -o "$obj"
+    $CC $CFLAGS $extra -c "$src" -o "$obj"
   fi
   OBJS="$OBJS $obj"
 }
@@ -325,7 +340,10 @@ compile arch/x86_64/isr_stub.S
 compile arch/x86_64/paging.c
 compile fb/fb.c
 compile fb/font.c
+compile fb/jpeg.c         # 10-16: JPEG 解码器 (锁屏壁纸)
+compile fb/wallpaper.c    # 10-16: 锁屏壁纸 + 时钟
 compile drivers/ps2.c
+compile drivers/rtc.c     # 10-16: CMOS RTC (锁屏时钟)
 compile drivers/ide.c
 compile drivers/pci.c
 compile drivers/svga.c
@@ -541,6 +559,20 @@ def main():
         except Exception as e:
             print(f"  [WARN] {qbc} 下载失败: {e}")
     sftp.close()
+
+    # ---- 10-16: 开发版跳过开机锁屏 (照抄 anim.tar "存在即启用" 哲学) ----
+    # initramfs.tar 是 build_initramfs.py 全量 walk initramfs/ 打的,
+    # 故本地删掉 .qbc 就不会进镜像; 内核侧 开机锁屏 创建失败即回退 登录。
+    # 只删这一个文件, 不动 initramfs/ 下其它任何东西。
+    if not release:
+        lock_qbc = os.path.join(ROOT, 'initramfs', 'apps', '开机锁屏.qbc')
+        if os.path.exists(lock_qbc):
+            os.remove(lock_qbc)
+            print("  开发版: 移除 initramfs/apps/开机锁屏.qbc (跳过锁屏, 直接进登录)")
+        else:
+            print("  开发版: 开机锁屏.qbc 本就不存在, 跳过锁屏")
+    else:
+        print("  发布版: 保留 开机锁屏.qbc (开机锁屏生效)")
 
     # ---- 阶段 7: 拷字体进 initramfs/boot/font.ttf (优先雅黑 msyh.ttc, 回退黑体 simhei.ttf)
     print("\n====== 阶段 7: 字体准备 ======")

@@ -125,17 +125,84 @@ void *memcpy(void *d, const void *s, unsigned long n) { q_memcpy(d, s, (int)n); 
 int memcmp(const void *a, const void *b, unsigned long n) { return q_memcmp(a, b, (int)n); }
 #endif
 
-/* ---- 字符串池 ---- */
+/* ---- 字符串池 + GC (10-17) ----
+ * 布局: [hdr 4B: 高16=mark/1 活, 低24=块长][字符串\0]
+ * 策略: 保守 mark-sweep, 不压实 (指针永不动, 无悬垂风险) ——
+ *   分配失败时自动 GC; 之后仍失败才报"池满"。
+ *   sweep 把死块挂 free 链 (best-fit); 分配优先走 free 链再走 top。
+ * 根集: g_glob 变量表 + AST 字面量 (g_nodes[].lit) + 数组 items +
+ *       窗口文本内核静态池不在此 (那是内核侧自己的拷贝)。
+ * 10-16 背景: 连接() 长循环把池撑爆崩溃 (锁屏"莫名跳登录"总根源),
+ * 本机制让泄漏可自愈, 脚本随便创建字符串不再溢出。 */
 static char g_strs[STR_MAX];
 static int  g_strs_top;
+static u32  g_str_allocs;      /* 分配计数 (触发闲时主动 GC) */
+static u32  g_str_gc_runs;     /* GC 次数 (串口可观测, 调试用) */
+#define STR_HDR   4            /* mark 活位(0x80000000) | len(低24位) */
+#define STR_MARK  0x80000000u
+
+static u32 sh_len(const char *sp) { u32 v; q_memcpy(&v, sp - STR_HDR, 4); return v & 0xFFFFFF; }
+static int sh_alive(const char *sp) { u32 v; q_memcpy(&v, sp - STR_HDR, 4); return (v & STR_MARK) != 0; }
+static void sh_setmark(char *sp) { u32 v; q_memcpy(&v, sp - STR_HDR, 4); v |= STR_MARK; q_memcpy(sp - STR_HDR, &v, 4); }
+static void sh_clearmark(char *sp) { u32 v; q_memcpy(&v, sp - STR_HDR, 4); v &= ~STR_MARK; q_memcpy(sp - STR_HDR, &v, 4); }
+
+/* free 链 (不压实): 死块按地址序串成链, 分配 best-fit */
+#define STR_FREES 256
+static char *g_free_blk[STR_FREES];   /* 块数据区指针 (sp) */
+static u32   g_free_len[STR_FREES];
+static int   g_free_n;
+
+/* qval/GC 本体均定义在后 (g_glob 区); 此处仅声明 gc_collect 供 q_strdup */
+static void gc_collect(void);
 static char *q_strdup(const char *p, int len) {
     if (len < 0) len = q_strlen(p);
-    if (g_strs_top + len + 1 > STR_MAX)
-        q_fail("运行错误", "字符串内存池已满", 0);
-    char *d = g_strs + g_strs_top;
+    if (len > 0xFFFF) len = 0xFFFF;               /* 块长上限 (24位字段足够, 防御) */
+    /* best-fit free 链 */
+    for (int i = 0; i < g_free_n; i++) {
+        u32 cap = sh_len(g_free_blk[i]);
+        if (cap >= (u32)len && (cap - (u32)len) < 64) {   /* 碎片容忍: 残 <64 直接用 */
+            char *d = g_free_blk[i];
+            g_free_blk[i] = g_free_blk[--g_free_n];
+            g_free_len[i] = g_free_len[g_free_n];
+            q_memcpy(d, p, len);
+            d[len] = 0;
+            u32 h = STR_MARK | (u32)len;          /* 复用块保持本长 (cap 留在头部, 不再记录) */
+            /* 注: 复用块头部 len 改为当前 len; 下一轮 sweep 按新的 len 走 */
+            q_memcpy(d - STR_HDR, &h, 4);
+            g_str_allocs++;
+            return d;
+        }
+    }
+    if (g_strs_top + STR_HDR + len + 1 > STR_MAX) {
+        gc_collect();                              /* 池满: 自动回收再试 */
+        for (int i = 0; i < g_free_n; i++) {
+            u32 cap = sh_len(g_free_blk[i]);
+            if (cap >= (u32)len && (cap - (u32)len) < 64) {
+                char *d = g_free_blk[i];
+                g_free_blk[i] = g_free_blk[--g_free_n];
+                g_free_len[i] = g_free_len[g_free_n];
+                q_memcpy(d, p, len);
+                d[len] = 0;
+                u32 h = STR_MARK | (u32)len;
+                q_memcpy(d - STR_HDR, &h, 4);
+                g_str_allocs++;
+                return d;
+            }
+        }
+        if (g_strs_top + STR_HDR + len + 1 > STR_MAX)
+            q_fail("运行错误", "字符串内存池已满 (GC 后仍不足)", 0);
+    }
+    char *d = g_strs + g_strs_top + STR_HDR;
+    u32 h = STR_MARK | (u32)len;
+    q_memcpy(g_strs + g_strs_top, &h, 4);
     q_memcpy(d, p, len);
     d[len] = 0;
-    g_strs_top += len + 1;
+    g_strs_top += STR_HDR + len + 1;
+    g_str_allocs++;
+    /* 闲时主动 GC: 每 8192 次分配清一波 (池用量 < 60% 时才值得) */
+    if ((g_str_allocs & 8191) == 0 &&
+        g_strs_top < STR_MAX * 6 / 10)
+        gc_collect();
     return d;
 }
 static char *q_sdup0(const char *s) { return q_strdup(s, q_strlen(s)); }
@@ -1178,10 +1245,66 @@ static u32 parse_expr(void) { return parse_or(); }
 typedef struct { char name[NAME_MAX]; qval v; } qvar;
 static qvar g_glob[GLOB_MAX];
 static int  g_glob_n;
+/* 10-17: 全局变量哈希桶 (len*131+首字节 & 63); -1 结尾链, 下标指向 g_glob */
+#define SCOPE_BKT 64
+static int g_bkt_head[SCOPE_BKT];
+static int g_bkt_next[GLOB_MAX];
+static void bkt_init(void) {
+    for (int i = 0; i < SCOPE_BKT; i++) g_bkt_head[i] = -1;
+    for (int i = 0; i < GLOB_MAX; i++) g_bkt_next[i] = -1;
+}
 typedef struct { qvar vars[VARS_PER_FR]; int n; } qframe;
 static qframe g_frames[FRAME_MAX];
 static int g_frame_top;
 static qval g_ret;
+
+static qvar *scope_find(u32 off, u32 len);
+/* ---- 10-17: 字符串池 mark-sweep GC 本体 (声明在前, 布局见 L128 区注释) ---- */
+static void gc_mark_val(qval v) {
+    if (v.type == Q_STR && v.as.s) sh_setmark(v.as.s);
+    else if (v.type == Q_ARR && v.as.arr) {
+        qarr *a = (qarr *)v.as.arr;
+        for (u16 i = 0; i < a->len; i++) gc_mark_val(a->items[i]);
+    }
+}
+static void gc_collect(void) {
+    /* 1. clear: 全池清 mark */
+    int p = 0;
+    while (p < g_strs_top) {
+        char *sp = g_strs + p + STR_HDR;
+        sh_clearmark(sp);
+        u32 l = sh_len(sp);
+        if (l == 0) break;                       /* 防御: 0 长陷入死循环 */
+        p += STR_HDR + (int)l + 1;
+    }
+    int swept_to = p;                            /* 有效池顶 (防尾部损坏) */
+    /* 2. mark: 根集 = 局部帧 + 全局表 + AST 字面量 + 数组池 */
+    for (int f = 0; f <= g_frame_top && f < FRAME_MAX; f++)
+        for (int i = 0; i < g_frames[f].n; i++) gc_mark_val(g_frames[f].vars[i].v);
+    for (int i = 0; i < g_glob_n; i++) gc_mark_val(g_glob[i].v);
+    for (u32 n = 0; n < g_node_top; n++) gc_mark_val(g_nodes[n].lit);
+    for (int i = 0; i < g_arr_used; i++)
+        for (u16 k = 0; k < g_arrs[i].len; k++) gc_mark_val(g_arrs[i].items[k]);
+    gc_mark_val(g_ret);
+    /* 3. sweep: 未标记块挂 free 链 (地址序扫描, best-fit 分配) */
+    g_free_n = 0;
+    p = 0;
+    int freed = 0;
+    while (p < swept_to) {
+        char *sp = g_strs + p + STR_HDR;
+        u32 l = sh_len(sp);
+        if (l == 0) break;
+        if (!sh_alive(sp) && g_free_n < STR_FREES) {
+            g_free_blk[g_free_n] = sp;
+            g_free_len[g_free_n] = l;
+            g_free_n++;
+            freed += (int)l;
+        }
+        p += STR_HDR + (int)l + 1;
+    }
+    (void)freed;
+    g_str_gc_runs++;
+}
 
 static qvar *scope_find(u32 off, u32 len) {
     const char *nm = g_src + off;
@@ -1192,10 +1315,19 @@ static qvar *scope_find(u32 off, u32 len) {
                 q_memcmp(fr->vars[i].name, nm, (int)len) == 0)
                 return &fr->vars[i];
     }
-    for (int i = 0; i < g_glob_n; i++)
-        if ((u32)q_strlen(g_glob[i].name) == len &&
-            q_memcmp(g_glob[i].name, nm, (int)len) == 0)
-            return &g_glob[i];
+    /* 10-17 加速: 全局表按 (len, 首字节) 分桶 —— 原线性扫 GLOB_MAX 256 项
+     * 是解释器热点 (每次变量读写在找不到局部时都全表扫)。桶 64 槽
+     * 链转 g_glob 下标, 新增变量入桶 (scope_set 侧), 桶下标 hash 时同样计算。 */
+    {
+        u32 bkt = (len * 131u + (u8)nm[0]) & (SCOPE_BKT - 1);
+        int bi = g_bkt_head[bkt];
+        while (bi >= 0) {
+            if ((u32)q_strlen(g_glob[bi].name) == len &&
+                q_memcmp(g_glob[bi].name, nm, (int)len) == 0)
+                return &g_glob[bi];
+            bi = g_bkt_next[bi];
+        }
+    }
     return 0;
 }
 
@@ -1203,12 +1335,19 @@ static void scope_set(u32 off, u32 len, qval v) {
     qvar *e = scope_find(off, len);
     if (e) { e->v = v; return; }
     if (g_glob_n >= GLOB_MAX) q_fail("运行错误", "全局变量表已满", 0);
-    qvar *g = &g_glob[g_glob_n++];
+    qvar *g = &g_glob[g_glob_n];
     q_memset(g, 0, sizeof(*g));
     if (len >= NAME_MAX) q_fail("运行错误", "名字过长", 0);
     q_memcpy(g->name, g_src + off, (int)len);
     g->name[len] = 0;
     g->v = v;
+    /* 10-17: 入哈希桶 (scope_find 同 hash 公式) */
+    {
+        u32 bkt = (len * 131u + (u8)(g->name[0])) & (SCOPE_BKT - 1);
+        g_bkt_next[g_glob_n] = g_bkt_head[bkt];
+        g_bkt_head[bkt] = g_glob_n;
+    }
+    g_glob_n++;
 }
 
 /* ---- 格式化 ---- */
@@ -2282,10 +2421,17 @@ static void scope_set_str(const char *name, qval v) {
         }
     if (g_glob_n >= GLOB_MAX)
         q_fail("运行错误", "全局变量表已满 (jui 控件过多?)", 0);
-    qvar *g = &g_glob[g_glob_n++];
+    qvar *g = &g_glob[g_glob_n];
     q_memcpy(g->name, name, len);
     g->name[len] = 0;
     g->v = v;
+    /* 10-17: 入桶 (与 scope_set 同 hash) */
+    {
+        u32 bkt = ((u32)len * 131u + (u8)(g->name[0])) & (SCOPE_BKT - 1);
+        g_bkt_next[g_glob_n] = g_bkt_head[bkt];
+        g_bkt_head[bkt] = g_glob_n;
+    }
+    g_glob_n++;
 }
 
 /* ---- 阶段 8.8: .jui 容器解析 ---- */
@@ -2968,6 +3114,7 @@ static u32 q_compile(void) {
     g_strs_top = 0;
     g_node_top = 1;
     g_func_n = 0; g_glob_n = 0; g_frame_top = 0; g_arr_used = 0;
+    bkt_init();   /* 10-17: 哈希桶复位 (与 g_glob_n 同步; 否则旧链指向脏槽) */
     g_ret = qnone();
 #ifdef QITHON_HOST_TEST
     g_rand = (u64)clock() * 2654435761ULL + 88172645463325252ULL;
@@ -3415,6 +3562,7 @@ void _start(void) {
         qbc_fixup_offsets_to_ptrs();
         /* 初始化运行时状态 (g_func_n 已从文件装载) */
         g_glob_n = 0; g_frame_top = 0; g_arr_used = 0;
+        bkt_init();   /* 10-17: 同步复位哈希桶 */
         g_ret = qnone();
         g_rand = q_rdtsc() ^ 88172645463325252ULL;
         if (!g_rand) g_rand = 88172645463325252ULL;

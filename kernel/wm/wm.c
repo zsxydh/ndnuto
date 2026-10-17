@@ -10,10 +10,12 @@
 #include "wm.h"
 #include "../fb/fb.h"
 #include "../fb/font.h"   /* 阶段 7: 矢量字体渲染 */
+#include "../fb/wallpaper.h"  /* 10-16: 开机锁屏 JPEG 壁纸 + 时钟 */
 #include "../drivers/ps2.h"
 #include "../drivers/virtio_gpu.h"  /* 8.21: 硬件光标 (激活时跳过软件光标) */
 #include "../proc/proc.h"  /* 阶段 8: proc_tick_total (状态栏时钟) */
 #include "../fs/ramfs.h"   /* 9a (8.23): 大开始菜单枚举 /apps/*.jkl */
+#include "../drivers/rtc.h"  /* 10-17: 任务栏时钟走 RTC (原开机秒数, 从零计) */
 #include "../lib/print.h"
 #include "../lib/string.h"
 
@@ -1542,10 +1544,17 @@ void wm_draw_taskbar(void) {
         bx += bw + 4;
         if (bx + icon_w > fb_width() - 80) break;
     }
-    /* 时钟 (右侧) */
+    /* 时钟 (右侧) —— 10-17: 从开机秒数(proc_tick)换成 RTC 真实时间
+     * (用户: "系统时间每次都从零开始"; VMware RTC = 宿主机时间) */
     {
-        u64 secs = proc_tick_total() / 100;
-        int s = (int)(secs % 60), m = (int)((secs / 60) % 60), h = (int)((secs / 3600) % 24);
+        rtc_time_t t;
+        rtc_read(&t);
+        int tz = 8;   /* 与 wallpaper.c 时钟一致的默认时区; 无 /etc/时区.cfg 时 */
+        extern int wp_tz_hour(void);
+        tz = wp_tz_hour();
+        int h = t.hour + tz, m = t.min, s = t.sec;
+        if (h < 0) h += 24;
+        if (h >= 24) h -= 24;
         char buf[16]; int n = 0;
         buf[n++] = (char)('0' + (h / 10) % 10); buf[n++] = (char)('0' + h % 10); buf[n++] = ':';
         buf[n++] = (char)('0' + (m / 10) % 10); buf[n++] = (char)('0' + m % 10); buf[n++] = ':';
@@ -1647,23 +1656,27 @@ long wm_sys_poll(long pid) {
         int hw_cur = virtio_gpu_hw_cursor_active();
         if (fb_can_flip()) {
             if (g_dirty || g_secure_mode) {
-                /* 8.23m: 安全模式下纯移动也整帧重画 —— 局部 restore 会把
-                 * 脏帧清屏前存下的旧背景像素回贴到纯黑屏上 = 光标拖尾
-                 * (用户实报: 鼠标左边老是拖、等下才消)。开销可忽略(锁屏场景)。 */
-                if (g_secure_mode && !g_dirty && !hw_cur && cmx >= 0) {
-                    fb_draw_rect(cmx, cmy, 32, 32, 0x101010);
-                }
+                /* 8.23m: 安全模式下纯移动也整帧重画 (开销可忽略, 锁屏场景)。
+                 * 10-16: 删掉原"先画一块 0x101010 纯黑擦旧箭头" —— 那是给纯黑
+                 * 锁屏准备的; 换成照片壁纸后它会在壁纸上留下黑色方块拖尾
+                 * (用户实报: 鼠标拖尾回来了)。安全模式每帧都整屏渲染 + flip,
+                 * 旧箭头本就被整帧覆盖, 无需这一步。 */
                 g_dirty = 0;
                 fb_set_target(fb_offscreen());
                 if (g_secure_mode) {
-                    /* 8.23d 安全模式: 纯黑整屏 + 仅属主窗口; 任务栏/浮层/其他窗口全不画
-                     * 8.23p: 画锁屏提示 (内核直绘; 锁屏脚本无窗口 qithon 无 显示 循环) */
-                    fb_clear(0x101010);
-                    font_draw_text_sz(fb_width() / 2 - 60, fb_height() / 2 - 90,
-                                      "NDNUTO", 0xEAEAEA, 0x101010, 32);
-                    font_draw_text_sz(fb_width() / 2 - 150, fb_height() / 2 + 120,
-                                      "▲ 上滑打开锁屏 · 或按任意键 ▲",
-                                      0x9AB0D0, 0x101010, 16);
+                    /* 8.23d 安全模式: 仅属主窗口; 任务栏/浮层/其他窗口全不画
+                     * 8.23p: 画锁屏提示 (内核直绘; 锁屏脚本无窗口 qithon 无 显示 循环)
+                     * 10-16: 纯黑换成真实 JPEG 壁纸 (wp_blit 内部已铺黑底兜底)
+                     *        + 时钟/日期压在壁纸上 */
+                    wp_blit();
+                    wp_draw_clock();
+                    /* 壁纸是照片, 底色不定 —— 提示文字改带阴影版本
+                     * (font.c 8.15 专为"白字压壁纸看不清"加的), 任意背景可读 */
+                    font_draw_text_shadow(fb_width() / 2 - 60, fb_height() / 2 - 90,
+                                          "NDNUTO", 0xF2F6FA, 0x000000, 32);
+                    font_draw_text_shadow(fb_width() / 2 - 150, fb_height() / 2 + 120,
+                                          "▲ 上滑打开锁屏 · 或按任意键 ▲",
+                                          0xB8CCE8, 0x000000, 16);
                     for (int i = 0; i < g_win_count; i++) {
                         wm_window_t *w = &g_windows[i];
                         if (!w->visible || w->dead || w->minimized) continue;
@@ -1688,24 +1701,27 @@ long wm_sys_poll(long pid) {
                 virtio_gpu_cursor_update(mx, my, wm_mouse_on_grip());
             } else {
                 fb_save_rect(mx, my, 32, 32, cursor_bg);
-                /* 8.17: 鼠标在可拉伸窗口的右下角缩放区 → 双向箭头光标;
-                 * 不可拉伸窗口 / 无窗口位置 仍画普通箭头 */
+                /* 10-17 拖影修复: 箭头黑描边 offs 含 -1 (会画到 mx-1,
+                 * 超出 save 的 32×32 左缘 1px = 擦不掉的左缘残影列)。
+                 * 绘制整体 +2 平移进安全区, 锚点视觉差 2px 无感。 */
                 if (wm_mouse_on_grip())
-                    fb_draw_cursor_nwse(mx, my, 0xFFFFFF);
+                    fb_draw_cursor_nwse(mx + 2, my + 2, 0xFFFFFF);
                 else
-                    fb_draw_cursor_arrow(mx, my, 0xFFFFFF);
+                    fb_draw_cursor_arrow(mx + 2, my + 2, 0xFFFFFF);
             }
         } else {
             /* 非双缓冲回退: 原路径 (直写 fb) */
             if (!hw_cur && cmx >= 0 && !g_secure_mode)
                 fb_restore_rect(cmx, cmy, 32, 32, cursor_bg);
-            if (g_secure_mode && !hw_cur && cmx >= 0)  /* 8.23m: 拖尾修复 (回退路径) */
-                fb_draw_rect(cmx, cmy, 32, 32, 0x101010);
+            /* 10-16: 安全模式(锁屏)删掉"画纯黑块擦箭头" —— 照片壁纸上会留黑块拖尾;
+             * 本路径每帧 wp_blit 整屏重绘, 旧箭头直接被覆盖, 无需单独擦。 */
             if (g_dirty || g_secure_mode) {
                 g_dirty = 0;
                 if (g_secure_mode) {
-                    /* 8.23d 安全模式: 纯黑整屏 + 仅属主窗口 (回退路径) */
-                    fb_clear(0x101010);
+                    /* 8.23d 安全模式: 仅属主窗口 (回退路径, 无双缓冲)
+                     * 10-16: 同上, 纯黑换成真实 JPEG 壁纸 + 时钟 */
+                    wp_blit();
+                    wp_draw_clock();
                     for (int i = 0; i < g_win_count; i++) {
                         wm_window_t *w = &g_windows[i];
                         if (!w->visible || w->dead || w->minimized) continue;
@@ -1726,10 +1742,10 @@ long wm_sys_poll(long pid) {
                 virtio_gpu_cursor_update(mx, my, wm_mouse_on_grip());
             } else {
                 fb_save_rect(mx, my, 32, 32, cursor_bg);
-                if (wm_mouse_on_grip())
-                    fb_draw_cursor_nwse(mx, my, 0xFFFFFF);
+                if (wm_mouse_on_grip())         /* 10-17: 同上 +2 平移 */
+                    fb_draw_cursor_nwse(mx + 2, my + 2, 0xFFFFFF);
                 else
-                    fb_draw_cursor_arrow(mx, my, 0xFFFFFF);
+                    fb_draw_cursor_arrow(mx + 2, my + 2, 0xFFFFFF);
             }
         }
         cmx = mx; cmy = my;

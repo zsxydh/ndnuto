@@ -11,6 +11,7 @@
 #include "arch/x86_64/paging.h"
 #include "fb/fb.h"
 #include "fb/font.h"   /* 阶段 7: TTF 字体引擎 */
+#include "fb/wallpaper.h"  /* 10-16: 开机锁屏 JPEG 壁纸 + 时钟 */
 #include "fb/beam_data.h"   /* beam.cur 提取的 I-beam 光标数据 (文本光标) */
 #include "drivers/ps2.h"
 #include "mm/kheap.h"
@@ -188,6 +189,11 @@ static void render_text_layer(void) {
 
 static void gui_main(void);   /* 前向声明: 兑底 GUI 主循环 (阶段 4 窗口演示) */
 
+/* 10-17 诊断金丝雀 (破案后删): 与 boot_app 等 .rodata 常量同区,
+ * kmain 各阶段校验字节和, 变化即锁定越界写入区间 */
+const char kCanaryA[] = "CANARY-A-0123456789-XYZ";
+const char kCanaryB[] = "CANARY-B-9876543210-WWW";
+
 /* 阶段 8/9a: 全部用户进程退出后的续点 ——
  * 9a (8.23) 起一律回登录界面 (桌面退出=注销回登录; 桌面崩溃自愈也不绕过登录) */
 static void idle_hook_stage6(void) {
@@ -346,6 +352,30 @@ void kmain(handoff_t *handoff) {
     fb_init(g_handoff);
     font_init();          /* 阶段 7: 解析 /boot/font.ttf; 失败则文本回落 hzk16 */
 
+    /* 10-17 金丝雀二分: 定位谁踩坏了 rodata 常量串 (boot_app 被踩成
+     * 'AIL: 删除失败' 实锤)。在每个候选阶段前后校验两个只读常量的
+     * 字节和; 变化即锁定区间。破案后整段删除。 */
+    {
+        extern const char kCanaryA[]; extern const char kCanaryB[];
+        u32 s0 = 0, s1 = 0;
+        for (int i = 0; kCanaryA[i]; i++) s0 += (u8)kCanaryA[i];
+        for (int i = 0; kCanaryB[i]; i++) s1 += (u8)kCanaryB[i];
+        printk("[canary] font_init 后: A=%08x B=%08x\n", s0, s1);
+    }
+
+    /* ---- 10-16: 开机锁屏壁纸 (ramfs 已在 317 行挂载, 仍在内核 CR3,
+     *      e->data 可直接解引用) ----
+     * 只在这里解码一次并转成 RGB; 失败静默降级 (wp_blit 退回纯黑),
+     * 不影响后续任何启动步骤。 */
+    wp_init("/boot/lockscreen.jpg");
+    {
+        extern const char kCanaryA[]; extern const char kCanaryB[];
+        u32 s0 = 0, s1 = 0;
+        for (int i = 0; kCanaryA[i]; i++) s0 += (u8)kCanaryA[i];
+        for (int i = 0; kCanaryB[i]; i++) s1 += (u8)kCanaryB[i];
+        printk("[canary] wp_init 后: A=%08x B=%08x\n", s0, s1);
+    }
+
     /* ---- 阶段 8.7/8.19 GPU 探测 (8.20 第四批提前到 GUI 初始化之前:
      *      virtio-gpu 成功时接管 fb -> 高半区渲染窗口, wm_init/首绘
      *      直接画进 virtio 2D 资源; VMware 无 virtio 设备, 打印"未发现"
@@ -359,17 +389,37 @@ void kmain(handoff_t *handoff) {
         extern int virtio_gpu_probe(void);
         virtio_gpu_probe();
     }
+    {
+        extern const char kCanaryA[]; extern const char kCanaryB[];
+        u32 s0 = 0, s1 = 0;
+        for (int i = 0; kCanaryA[i]; i++) s0 += (u8)kCanaryA[i];
+        for (int i = 0; kCanaryB[i]; i++) s1 += (u8)kCanaryB[i];
+        printk("[canary] GPU 探测后: A=%08x B=%08x\n", s0, s1);
+    }
 
     if (fb_width() > 0) {
         g_mouse_x = fb_width()  / 2;
         g_mouse_y = fb_height() / 2;
         wm_init();
         wm_draw_desktop();
+        /* 10-16: 进 ring3 前先把锁屏壁纸画一帧
+         * 开机锁屏.jky 的等待循环只有 稍等() (SYS_yield), 不调用 win_poll,
+         * 而安全模式渲染管线的唯一入口就是 SYS_win_poll —— 不在这里画一帧
+         * 开机第一屏就停在桌面底色上, 看不到壁纸。 */
+        wp_blit();
+        wp_draw_clock();
         fb_present();   /* 8.20: virtio 接管时启动桌面立即上屏 (GOP 下 no-op) */
         printk("OK: GUI early-init done (%dx%d), file manager next\n",
                fb_width(), fb_height());
     } else {
         printk("WARN: no framebuffer, GUI syscalls will be no-ops\n");
+    }
+    {
+        extern const char kCanaryA[]; extern const char kCanaryB[];
+        u32 s0 = 0, s1 = 0;
+        for (int i = 0; kCanaryA[i]; i++) s0 += (u8)kCanaryA[i];
+        for (int i = 0; kCanaryB[i]; i++) s1 += (u8)kCanaryB[i];
+        printk("[canary] GUI 首绘后: A=%08x B=%08x\n", s0, s1);
     }
 
     /* ---- 阶段 8.6: PCI 枚举 + IDE 磁盘探测 + FAT16 可写文件系统 ----
@@ -400,11 +450,29 @@ void kmain(handoff_t *handoff) {
 
     /* ---- 阶段 9a (8.23): 开机进登录界面 (登录.jky 验证后 exec 桌面) ----
      * 老启动桌面直接 spawn 改为登录链: 登录成功 -> setuid -> 运行文件("/apps/桌面.jky") */
-    int pid_q = proc_create_from_file_arg("/apps/qithon.bin",
-                                           "/apps/开机锁屏.qbc");
+    /* ---- 10-16: 开机锁屏 debug 开关 ----
+     * 照抄 anim.tar "存在即启用, 不存在即跳过" 的哲学: 开发版
+     * (build_all.py 非 --release) 不把 /apps/开机锁屏.qbc 打进 initramfs,
+     * 这里创建失败就自然回退到登录界面, 零 #ifdef。 */
+    const char *boot_app = "/apps/开机锁屏.qbc";
+    {
+        /* 10-17: 破案用金丝雀 + 每次创建前 dump boot_app 当前实容 */
+        extern const char kCanaryA[]; extern const char kCanaryB[];
+        u32 s0 = 0, s1 = 0;
+        for (int i = 0; kCanaryA[i]; i++) s0 += (u8)kCanaryA[i];
+        for (int i = 0; kCanaryB[i]; i++) s1 += (u8)kCanaryB[i];
+        printk("[canary] proc_create 前: A=%08x B=%08x boot_app='%s'\n",
+               s0, s1, boot_app);
+    }
+    int pid_q = proc_create_from_file_arg("/apps/qithon.bin", boot_app);
+    if (pid_q <= 0) {
+        printk("[main] 开机锁屏不可用 (开发版), 直接进登录界面\n");
+        boot_app = "/apps/登录.qbc";
+        pid_q = proc_create_from_file_arg("/apps/qithon.bin", boot_app);
+    }
     if (pid_q > 0) {
-        printk("\n=== M8: qithon desktop started (pid %d), entering ring3 ===\n",
-               pid_q);
+        printk("\n=== M8: qithon 启动 %s (pid %d), entering ring3 ===\n",
+               boot_app, pid_q);
         proc_run_all();       /* 进入 ring3, 正常情况下不再返回 */
     }
     printk("WARN: qithon runtime not found / create failed, skip to GUI\n");

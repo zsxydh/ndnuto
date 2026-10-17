@@ -126,9 +126,16 @@ static u8 *read_file_via_fs(efi_simple_fs_t *fs, const char *path, u64 *out_size
      * BootServices 没有 AllocatePool? 不, BS offset 0x40 is AllocatePool,
      * 但 handoff.c 里 ExitBootServices 之前用 AllocatePool 也行.
      * 简易: 直接用 AllocatePages (0x48) 或者写死一个高地址.
-     * 我们用一个简单的方案: 直接用物理地址 0x200000 (2MB) 做临时缓冲.
-     */
-    u8 *buf = (u8*)0x2000000ULL;   /* 临时缓冲区 32MB */
+     * 我们用一个简单的方案: 写死一个高地址做临时缓冲.
+     *
+     * 10-16 选址变更 0x2000000(32MB) -> 0x4000000(64MB):
+     * initramfs 紧跟内核 BSS 之后落位 (boot_main.c: iram_phys=kpe 对齐)。
+     * 内核 BSS 增大 (锁屏壁纸静态缓冲 +4MB) 后 initramfs 尾部越过了 32MB,
+     * 而旧临时缓冲恰好在 32MB —— 发布版播开机动画时 anim.tar 读进
+     * 32MB 缓冲, 把 initramfs 尾部 (font.ttf 尾/lockscreen.jpg/用户表)
+     * 整个冲掉, 内核 tar 解析踩进 anim 数据区, 壁纸丢失+用户表丢失。
+     * 64MB 以上当前无任何占用 (内核 1MB 起 ~16MB, initramfs ~36MB 止)。 */
+    u8 *buf = (u8*)0x4000000ULL;   /* 临时缓冲区 32MB (物理 64MB-96MB) */
     u64 buf_cap = 32 * 1024 * 1024ULL;
     if (sz > buf_cap) { fp->Close(fp); root->Close(root); return 0; }
     u64 read_size = buf_cap;
@@ -348,7 +355,15 @@ int loader_load_initramfs(u64 load_phys, u64 max_size, u64 *out_size) {
                     fp(handles);
                     return 3;
                 }
-                /* read_file_via_fs 读到临时缓冲 0x2000000, 这里拷到落位地址 */
+                /* 10-16 护栏: initramfs 尾部绝不能碰到 0x4000000 临时缓冲
+                 * (动画/文件读取都经它中转, 碰上就会被冲掉) */
+                if (load_phys + sz > 0x4000000ULL) {
+                    dprint("[loader] ERR: initramfs 尾部越过 64MB 临时缓冲! end=");
+                    dprint_hex(load_phys + sz); dnl();
+                    fp(handles);
+                    return 4;
+                }
+                /* read_file_via_fs 读到临时缓冲 0x4000000, 这里拷到落位地址 */
                 bl_memcpy((u8*)load_phys, tmp, sz);
                 *out_size = sz;
                 dprint("[loader] OK: initramfs at "); dprint_hex(load_phys);
@@ -366,8 +381,10 @@ int loader_load_initramfs(u64 load_phys, u64 max_size, u64 *out_size) {
 /* ============================================================
  * GRND Bootloader: 任意启动设备文件原地读取 (8.22 开机动画)
  * 枚举所有 SimpleFileSystem, 找含 path 的卷, 整文件单次 Read
- * 到 0x2000000 临时缓冲 (原地, 调用方只读; 与 kernel/initramfs
- * 顺序复用同一缓冲, 动画播完才加载内核, 无冲突)。
+ * 到 0x4000000 临时缓冲 (原地, 调用方只读)。
+ * 10-16 注意: 8.23 起 kernel+initramfs 在动画**之前**预载进内存,
+ * 动画读文件与它们**同时存活** —— 缓冲必须避开 kernel+initramfs
+ * 的物理区间, 故定在 64MB (见 read_file_via_fs 的选址注释)。
  * 返回 0=成功; 1=无 FS; 2=所有卷都找不到该文件
  * ============================================================ */
 int loader_read_file_inplace(const char *path, u8 **out_buf, u64 *out_size) {

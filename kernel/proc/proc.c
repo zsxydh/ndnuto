@@ -567,6 +567,25 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
         return (long)g_tick_total;
 
     case SYS_yield: {
+        /* 10-16: 安全模式 (锁屏) 下的渲染触发点。
+         * 开机锁屏.jky 的等待循环只有 稍等() (本 syscall), 不调用 win_poll,
+         * 而 wm_sys_poll 是全内核唯一的渲染入口 —— 不补这一下, 锁屏壁纸
+         * 上画的时钟就永远停在开机那一刻。
+         * 仅在 wm_secure_active() 时生效 (普通桌面应用走自己的 win_poll)。
+         * 节流到 10 tick (~10Hz): 锁屏的光标/时钟全靠这条路径刷新,
+         * 1Hz 会让光标一秒才挪一次 (用户体感=拖尾/卡死); 10Hz 下整帧
+         * (blit+flip≈几 ms) 只占约 3% CPU, 可接受。 */
+        if (wm_secure_active()) {
+            static u64 sec_last_tick = 0;
+            u64 now = g_tick_total;
+            if (sec_last_tick == 0 || (s64)(now - sec_last_tick) >= 10) {
+                sec_last_tick = now;
+                u64 saved_cr3 = read_cr3();
+                wr_cr3(g_kernel_cr3);
+                wm_sys_poll(g_cur ? g_cur->pid : 0);
+                wr_cr3(saved_cr3);
+            }
+        }
         /* 阶段 8: 静默切换 —— 桌面等待循环高频让出, 不再逐次刷串口 */
         proc_t *next = pick_next(g_cur);
         if (next && next != g_cur) switch_to(next);
@@ -1528,6 +1547,9 @@ int proc_create(const char *name, const u8 *bin, u64 size, const char *arg) {
             int ai = 0;
             while (arg[ai] && ai < USER_ARG_MAX) { ap[ai] = arg[ai]; ai++; }
             ap[ai] = 0;
+            /* 10-16 临时诊断: pid1 跑到 demo.jky (参数页读出空), 回写验证 */
+            printk("[proc] DBG arg页=%x len=%d 首字节=%02x '%s'\n",
+                   (u32)cf[USER_CODE_PAGES], ai, (u8)ap[0], ap);
         }
         p->code_frame = cf[0];
     }
