@@ -3784,7 +3784,6 @@ static long q_secure_mode(long on) {   /* 8.23d: host 桩 (静默, 防锁屏自�
 static long q_mouse_pos(void) {        /* 8.23d: host 桩 (静默: 锁屏自测循环百万次调用, 不能 printf) */
     return 512 | (384L << 12);
 }
-static long q_key_poll_silent(void) { return 0; }
 static long q_sleep_ms(long ms) {     /* 8.23f: host 桩 (静默防刷屏; 宿主无需真睡) */
     (void)ms; return 0;
 }
@@ -3831,9 +3830,9 @@ static long q_gui_reset(void) {
     host_ctrl_seq = 0;
     return 0;
 }
-/* 阶段 8: 桌面环境桩 */
+/* 阶段 8: 桌面环境桩 (10-31: q_yield/q_key_poll 静音 —— 锁屏自测循环每轮调用,
+ * 曾把构建日志刷出百万行) */
 static void q_yield(void) {
-    printf("[gui] 让出 CPU\n");
 }
 static long q_spawn(const char *script) {
     printf("[gui] 启动应用: %s\n", script);
@@ -3863,8 +3862,7 @@ static long q_select_ctrl(long id) {
     return 0;
 }
 static long q_key_poll(void) {
-    printf("[gui] 取按键\n");
-    return 0;   /* 桩: 无事件 */
+    return 0;   /* 桩: 无事件 (10-31 静音: 锁屏循环高频调用防刷屏) */
 }
 /* 阶段 8.1: 右键菜单 / 自适应布局桩 */
 static long q_ev_info(void) {

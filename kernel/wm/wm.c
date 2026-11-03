@@ -371,9 +371,11 @@ void wm_resize(wm_window_t *win, int w, int h) {
     wm_mark_dirty();
 }
 
-/* 点在窗口范围内? */
+/* 点在窗口范围内? (10-31: 最小化窗口不可命中 —— 壁纸态下隐形窗口
+ * 仍能被点击/拖动/触发三键, 用户实报"锁屏窗口能拖不能点"的诡异根源) */
 static int hit_win(wm_window_t *win, int mx, int my) {
-    return mx >= win->x && mx < win->x + win->w &&
+    return !win->minimized &&
+           mx >= win->x && mx < win->x + win->w &&
            my >= win->y && my < win->y + win->h;
 }
 /* 点在标题栏? */
@@ -808,7 +810,11 @@ int wm_secure_owner_windowless(void) {
 int wm_secure_owner(void) { return g_secure_pid; }
 /* 8.23d: 鼠标实时位置 (锁屏壁纸划动检测; SYS_mouse_pos) */
 long wm_mouse_pos(void) {
-    return (long)g_mouse_x | ((long)g_mouse_y << 12);
+    /* 10-31: 高 8 位打包鼠标按键 (bit24=左 bit25=右) —— 锁屏手势需判"按住",
+     * 原只回坐标导致"按住上滑"没实现按住判定, 鼠标随手向上一动 60px 就秒解锁。
+     * 低 24 位坐标语义不变, 现有拆包 (取余 4096 / 除 4096) 不受影响。 */
+    return (long)g_mouse_x | ((long)g_mouse_y << 12) |
+           ((long)(g_mouse_buttons & 3) << 24);
 }
 
 /* 8.17: 鼠标是否在某个可拉伸窗口的右下角缩放区 (18×18)。
@@ -1083,7 +1089,11 @@ void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
      * 壁纸/图标层/别人的窗口)全部吞掉; 鼠标划动仍被上层的取鼠标位置 记录。 */
     if (g_secure_mode) {
         if (pressed || rpressed) {
-            /* 落点在属主窗口内: 放行给下方逻辑; 否则整吞 */
+            /* 落点在属主窗口内: 放行给下方逻辑; 否则:
+             * 10-31: 属主有最小化窗口 (登录被最小化后的壁纸态) ->
+             *   点击任意处 = 还原它 ("点击继续"; 安全模式任务栏隐藏,
+             *   没有别的还原入口, 用户曾被困死在假锁屏);
+             * 无最小化窗口 (真锁屏进程) -> 维持整吞 (不干扰手势/按键)。 */
             int ok = 0;
             for (int i = 0; i < g_win_count && !ok; i++) {
                 wm_window_t *win = &g_windows[i];
@@ -1091,7 +1101,25 @@ void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
                 if (win->owner_pid != g_secure_pid) continue;
                 if (hit_win(win, mx, my)) ok = 1;
             }
-            if (!ok) return;
+            if (!ok) {
+                if (pressed) {
+                    for (int i = 0; i < g_win_count; i++) {
+                        wm_window_t *win = &g_windows[i];
+                        if (!win->visible || win->dead || win->plain) continue;
+                        if (win->owner_pid != g_secure_pid) continue;
+                        if (win->minimized) {
+                            win->minimized = 0;
+                            z_push(i);
+                            g_active = win;
+                            wm_mark_dirty();
+                            printk("[wm] 锁屏态点击 -> 还原属主最小化窗口 win%d\n",
+                                   i + 1);
+                            break;
+                        }
+                    }
+                }
+                return;
+            }
         }
         /* released 在属主窗口内才走 (否则吞) */
         if (released) {
@@ -1446,6 +1474,8 @@ void wm_close_owner_windows(int pid) {
 /* 阶段 8.1: 关闭单个窗口 (死槽可复用) */
 void wm_close_window(wm_window_t *w) {
     if (!w) return;
+    /* 10-31 诊断: 三键/收尸路径可见 (用户实报"点三键没反应"曾无任何日志) */
+    printk("[wm] 关闭窗口 win%d (pid %d)\n", (int)wm_win_index(w) + 1, w->owner_pid);
     if (g_active == w) g_active = 0;
     if (g_sysm_win == wm_win_index(w)) g_sysm_win = -1;  /* 8.11: 系统菜单跟着目标消亡 */
     w->visible = 0;
@@ -1465,6 +1495,8 @@ void wm_select_ctrl(int ctrl_id) {
 
 void wm_minimize(wm_window_t *w) {
     if (!w || w->plain) return;   /* 无框窗口(桌面/菜单)不最小化 */
+    /* 10-31 诊断: 三键命中可见 */
+    printk("[wm] 最小化窗口 win%d (pid %d)\n", (int)wm_win_index(w) + 1, w->owner_pid);
     w->minimized = 1;
     if (g_active == w) g_active = 0;
     wm_mark_dirty();
