@@ -522,10 +522,6 @@ typedef struct { char name[NAME_MAX]; u32 params; u32 body; int nargs; } qfunc;
 static qfunc g_funcs[FUNC_MAX];
 static int g_func_n;
 
-static int name_eq(const char *stored, const char *nm, u32 len) {
-    return (u32)q_strlen(stored) == len && q_memcmp(stored, nm, (int)len) == 0;
-}
-
 /* ---- 解析 ---- */
 static int g_tp;
 static tok_t *pk(void) { return &g_toks[g_tp]; }
@@ -1242,8 +1238,11 @@ static u32 parse_or(void) {
 static u32 parse_expr(void) { return parse_or(); }
 
 /* ---- 作用域 ---- */
-typedef struct { char name[NAME_MAX]; qval v; } qvar;
+typedef struct { char name[NAME_MAX]; u8 nl; qval v; } qvar;   /* nl: 名字字节数 (10-31: 查找免 strlen; 新建 qvar 必须同步填 nl!) */
 static qvar g_glob[GLOB_MAX];
+/* 10-31 常数优化: 0-99 数字串缓存 (q_fmt_i 命中直接返回, 免池分配+GC;
+ * 缓存串在 gc_collect 根集保活 — qval_to_str 调用方全部只读) */
+static char *g_small_int[100];
 static int  g_glob_n;
 /* 10-17: 全局变量哈希桶 (len*131+首字节 & 63); -1 结尾链, 下标指向 g_glob */
 #define SCOPE_BKT 64
@@ -1285,6 +1284,8 @@ static void gc_collect(void) {
     for (u32 n = 0; n < g_node_top; n++) gc_mark_val(g_nodes[n].lit);
     for (int i = 0; i < g_arr_used; i++)
         for (u16 k = 0; k < g_arrs[i].len; k++) gc_mark_val(g_arrs[i].items[k]);
+    for (int i = 0; i < 100; i++)
+        if (g_small_int[i]) gc_mark_val(qstr(g_small_int[i]));
     gc_mark_val(g_ret);
     /* 3. sweep: 未标记块挂 free 链 (地址序扫描, best-fit 分配) */
     g_free_n = 0;
@@ -1311,7 +1312,7 @@ static qvar *scope_find(u32 off, u32 len) {
     if (g_frame_top > 0) {
         qframe *fr = &g_frames[g_frame_top - 1];
         for (int i = 0; i < fr->n; i++)
-            if ((u32)q_strlen(fr->vars[i].name) == len &&
+            if ((u32)fr->vars[i].nl == len &&
                 q_memcmp(fr->vars[i].name, nm, (int)len) == 0)
                 return &fr->vars[i];
     }
@@ -1322,7 +1323,7 @@ static qvar *scope_find(u32 off, u32 len) {
         u32 bkt = (len * 131u + (u8)nm[0]) & (SCOPE_BKT - 1);
         int bi = g_bkt_head[bkt];
         while (bi >= 0) {
-            if ((u32)q_strlen(g_glob[bi].name) == len &&
+            if ((u32)g_glob[bi].nl == len &&
                 q_memcmp(g_glob[bi].name, nm, (int)len) == 0)
                 return &g_glob[bi];
             bi = g_bkt_next[bi];
@@ -1340,6 +1341,7 @@ static void scope_set(u32 off, u32 len, qval v) {
     if (len >= NAME_MAX) q_fail("运行错误", "名字过长", 0);
     q_memcpy(g->name, g_src + off, (int)len);
     g->name[len] = 0;
+    g->nl = (u8)len;
     g->v = v;
     /* 10-17: 入哈希桶 (scope_find 同 hash 公式) */
     {
@@ -1362,9 +1364,14 @@ static int put_i64(char *dst, i64 v) {
 }
 
 static char *q_fmt_i(i64 v) {
+    /* 10-31 常数优化: 0-99 小整数命中缓存直接返回 (时钟/计数/循环下标
+     * 高频; 免字符串池分配 + GC 压力; 缓存串 gc_collect 根集保活) */
+    if (v >= 0 && v < 100 && g_small_int[v]) return g_small_int[v];
     char buf[24];
     int n = put_i64(buf, v);
-    return q_strdup(buf, n);
+    char *s = q_strdup(buf, n);
+    if (v >= 0 && v < 100) g_small_int[v] = s;
+    return s;
 }
 
 static char *q_fmt_f(f64 v) {
@@ -1655,6 +1662,37 @@ static const char *NATS[NAT_COUNT] = {
     "安全模式", "取鼠标位置",
     "等待",
 };
+
+/* ---- 10-31 性能优化: native 名哈希桶 ----
+ * 原 eval_call 每次调用线性扫 NAT_COUNT≈73 项 (每项 strlen+memcmp),
+ * 是解释器最大热点 (锁屏/事件循环每轮多次 native 调用)。
+ * 公式与 g_glob 桶同源 (len*131+首字节 & 63); g_nat_len 预存名字
+ * 字节数, 桶内候选比较零 strlen。nat_hash_init 在 q_execute 开头
+ * 一次性建表 (NATS 是 const 表, 不随脚本变化)。 */
+#define NAT_BKT 64
+static int g_nat_bkt_head[NAT_BKT];
+static int g_nat_bkt_next[NAT_COUNT];
+static u8  g_nat_len[NAT_COUNT];
+static void nat_hash_init(void) {
+    for (int i = 0; i < NAT_BKT; i++) g_nat_bkt_head[i] = -1;
+    for (int i = 0; i < NAT_COUNT; i++) {
+        const char *nm = NATS[i];
+        u32 len = (u32)q_strlen(nm);
+        g_nat_len[i] = (u8)len;
+        u32 bkt = (len * 131u + (u8)nm[0]) & (NAT_BKT - 1);
+        g_nat_bkt_next[i] = g_nat_bkt_head[bkt];
+        g_nat_bkt_head[bkt] = i;
+    }
+}
+/* 按名字找 native 序号; 找不到 -1 (语义同原线性扫) */
+static int nat_find(const char *nm, u32 len) {
+    if (len == 0) return -1;
+    u32 bkt = (len * 131u + (u8)nm[0]) & (NAT_BKT - 1);
+    for (int i = g_nat_bkt_head[bkt]; i >= 0; i = g_nat_bkt_next[i])
+        if ((u32)g_nat_len[i] == len &&
+            q_memcmp(NATS[i], nm, (int)len) == 0) return i;
+    return -1;
+}
 
 /* 阶段 8.1 前置声明: 窗口级事件绑定表 (定义见 GUI 支撑区) + 点击绑定清理
  * (native_exec 的 关闭窗口 要先用到) */
@@ -2244,6 +2282,36 @@ static qval eval(u32 n);
 static int exec_block(u32 b);
 static int exec_stmt(u32 s);
 
+/* ---- 10-31 性能优化: 用户函数名哈希桶 ----
+ * 原 4 处 (eval_call/点击分发/窗口事件分发/检测回调) 各自线性扫
+ * g_funcs; 统一 fn_find 哈希 (公式与 g_glob 桶同源)。g_funcs 是
+ * .qbc 定长结构 (60B, 格式契约不可改), 名字长度缓存到 g_fn_len。
+ * fn_hash_init 在 q_execute 开头调用 (装载/解析完成后函数表定型)。 */
+#define FN_BKT 64
+static int g_fn_bkt_head[FN_BKT];
+static int g_fn_bkt_next[FUNC_MAX];
+static u8  g_fn_len[FUNC_MAX];
+static void fn_hash_init(void) {
+    for (int i = 0; i < FN_BKT; i++) g_fn_bkt_head[i] = -1;
+    for (int i = 0; i < g_func_n; i++) {
+        const char *nm = g_funcs[i].name;
+        u32 len = (u32)q_strlen(nm);
+        g_fn_len[i] = (u8)len;
+        u32 bkt = (len * 131u + (u8)nm[0]) & (FN_BKT - 1);
+        g_fn_bkt_next[i] = g_fn_bkt_head[bkt];
+        g_fn_bkt_head[bkt] = i;
+    }
+}
+/* 按名字找函数序号; 找不到 -1 (语义同原线性扫) */
+static int fn_find(const char *nm, u32 len) {
+    if (len == 0) return -1;
+    u32 bkt = (len * 131u + (u8)nm[0]) & (FN_BKT - 1);
+    for (int i = g_fn_bkt_head[bkt]; i >= 0; i = g_fn_bkt_next[i])
+        if ((u32)g_fn_len[i] == len &&
+            q_memcmp(g_funcs[i].name, nm, (int)len) == 0) return i;
+    return -1;
+}
+
 /* 调用用户函数 (eval_call 与点击事件分发共用):
  * 压帧 -> 绑参 -> 执行 -> 出栈; 返回值经 g_ret (return) 传递 */
 static qval call_user_func(int fi, qval *argv, int argc, u32 line) {
@@ -2260,6 +2328,7 @@ static qval call_user_func(int fi, qval *argv, int argc, u32 line) {
         q_memset(v, 0, sizeof(*v));
         q_memcpy(v->name, g_src + g_nodes[p].name_off,
                  (int)g_nodes[p].name_len);
+        v->nl = (u8)g_nodes[p].name_len;
         v->name[g_nodes[p].name_len] = 0;
         v->v = qnone();
     }
@@ -2280,14 +2349,15 @@ static qval eval_call(u32 n) {
         if (ai >= ARG_MAX) q_fail("运行错误", "实参太多", N->line);
         argv[ai++] = eval(p);
     }
-    for (int i = 0; i < NAT_COUNT; i++)
-        if (name_eq(NATS[i], nm, len)) return native_exec(i, argv, ai, N->line);
-    for (int i = 0; i < g_func_n; i++) {
-        if (!name_eq(g_funcs[i].name, nm, len)) continue;
-        if (g_funcs[i].nargs != ai)
+    /* 10-31: native/函数双哈希查找 (原两段线性扫是解释器最大热点) */
+    int ni = nat_find(nm, len);
+    if (ni >= 0) return native_exec(ni, argv, ai, N->line);
+    int fi = fn_find(nm, len);
+    if (fi >= 0) {
+        if (g_funcs[fi].nargs != ai)
             q_fail_n("运行错误", "函数『", N->name_off, N->name_len,
                      "』的参数个数不符", N->line);
-        return call_user_func(i, argv, ai, N->line);
+        return call_user_func(fi, argv, ai, N->line);
     }
     q_fail_n("运行错误", "未定义的函数『", N->name_off, N->name_len, "』", N->line);
     return qnone();
@@ -2414,16 +2484,21 @@ static void bind_clear_win(long win) {
 static void scope_set_str(const char *name, qval v) {
     int len = q_strlen(name);
     if (len >= NAME_MAX) len = NAME_MAX - 1;
-    for (int i = 0; i < g_glob_n; i++)
-        if (q_strlen(g_glob[i].name) == len &&
-            q_memcmp(g_glob[i].name, name, len) == 0) {
-            g_glob[i].v = v; return;
-        }
+    /* 10-31: 走哈希桶查找 (原线性扫 g_glob 256 项; 公式同 scope_find) */
+    {
+        u32 bkt = ((u32)len * 131u + (u8)name[0]) & (SCOPE_BKT - 1);
+        for (int bi = g_bkt_head[bkt]; bi >= 0; bi = g_bkt_next[bi])
+            if ((u32)g_glob[bi].nl == (u32)len &&
+                q_memcmp(g_glob[bi].name, name, len) == 0) {
+                g_glob[bi].v = v; return;
+            }
+    }
     if (g_glob_n >= GLOB_MAX)
         q_fail("运行错误", "全局变量表已满 (jui 控件过多?)", 0);
     qvar *g = &g_glob[g_glob_n];
     q_memcpy(g->name, name, len);
     g->name[len] = 0;
+    g->nl = (u8)len;
     g->v = v;
     /* 10-17: 入桶 (与 scope_set 同 hash) */
     {
@@ -2604,10 +2679,7 @@ static long q_load_ui_layer(const char *path, long win, const char *layer, u32 l
 static void gui_dispatch_click(long ctrl_id) {
     for (int i = 0; i < g_bind_n; i++) {
         if (g_binds[i].ctrl_id != (int)ctrl_id) continue;
-        int fi = -1;
-        for (int k = 0; k < g_func_n; k++)
-            if (name_eq(g_funcs[k].name, g_binds[i].fn,
-                        (u32)q_strlen(g_binds[i].fn))) { fi = k; break; }
+        int fi = fn_find(g_binds[i].fn, (u32)q_strlen(g_binds[i].fn));
         if (fi < 0) q_fail("运行错误", "点击事件绑定的函数未定义", 0);
         if (g_funcs[fi].nargs == 0) {
             call_user_func(fi, 0, 0, 0);
@@ -2623,10 +2695,7 @@ static void gui_dispatch_click(long ctrl_id) {
 
 /* 阶段 8.14: 检测按钮回调 —— 按函数名调用 0 参 qithon 函数 (NWSHOW 每轮触发) */
 static void call_detect_fn(const char *fn_name) {
-    int fi = -1;
-    for (int k = 0; k < g_func_n; k++)
-        if (name_eq(g_funcs[k].name, fn_name,
-                    (u32)q_strlen(fn_name))) { fi = k; break; }
+    int fi = fn_find(fn_name, (u32)q_strlen(fn_name));
     if (fi < 0) { q_sout("[qithon] 检测按钮回调函数未定义: ");
                   q_sout(fn_name); q_sout("\n"); return; }
     if (g_funcs[fi].nargs == 0) call_user_func(fi, 0, 0, 0);
@@ -2640,9 +2709,7 @@ static void win_event_dispatch(char binds[][NAME_MAX], const char *what) {
     if (win < 1 || win > 8) return;
     char *fn = binds[win - 1];
     if (!fn[0]) return;
-    int fi = -1;
-    for (int k = 0; k < g_func_n; k++)
-        if (name_eq(g_funcs[k].name, fn, (u32)q_strlen(fn))) { fi = k; break; }
+    int fi = fn_find(fn, (u32)q_strlen(fn));
     if (fi < 0)
         q_fail(what, "窗口事件绑定的函数未定义", 0);
     if (g_funcs[fi].nargs != 0)
@@ -2834,7 +2901,12 @@ static int exec_stmt(u32 s) {
         for (;;) {
             long ev = q_gui_poll();
             if (ev == -1) return 0;
-            if (ev == -4) { q_exit(0); }   /* 阶段 8.5: 主窗口被 ✕ 关闭 -> 退出 */
+            if (ev == -4) {   /* 阶段 8.5: 主窗口被 ✕ 关闭 -> 退出
+                10-31 观测: 曾发生登录进程进 NWSHOW 首轮即静默退出
+                (pid2/3 秒退循环, 无任何日志) —— 退出前留串口证据 */
+                q_sout("[qithon] poll=-4 本进程已无可见窗口, 自动退出\n");
+                q_exit(0);
+            }
             if (ev == -2) { win_event_dispatch(g_rc_binds, "右键事件错误"); continue; }
             if (ev == -3) { win_event_dispatch(g_empty_binds, "空白点击事件错误"); continue; }
             if (ev > 0) {
@@ -3143,9 +3215,11 @@ static u32 q_compile(void) {
 
 /* 执行阶段: 找『主』函数调用, 否则执行顶层语句 */
 static int q_execute(u32 prog) {
-    int main_idx = -1;
-    for (int i = 0; i < g_func_n; i++)
-        if (name_eq(g_funcs[i].name, "主", 3)) { main_idx = i; break; }
+    /* 10-31 性能优化: 执行前一次性建 native/函数名哈希表
+     * (.qbc/.jky 两条装载路径的唯一公共执行入口; 此时函数表已定型) */
+    nat_hash_init();
+    fn_hash_init();
+    int main_idx = fn_find("主", 3);
     if (main_idx >= 0) {
         qfunc *f = &g_funcs[main_idx];
         if (f->nargs != 0) q_fail("运行错误", "入口函数『主』不能带参数", 0);

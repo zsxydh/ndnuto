@@ -450,10 +450,9 @@ void kmain(handoff_t *handoff) {
 
     /* ---- 阶段 9a (8.23): 开机进登录界面 (登录.jky 验证后 exec 桌面) ----
      * 老启动桌面直接 spawn 改为登录链: 登录成功 -> setuid -> 运行文件("/apps/桌面.jky") */
-    /* ---- 10-16: 开机锁屏 debug 开关 ----
-     * 照抄 anim.tar "存在即启用, 不存在即跳过" 的哲学: 开发版
-     * (build_all.py 非 --release) 不把 /apps/开机锁屏.qbc 打进 initramfs,
-     * 这里创建失败就自然回退到登录界面, 零 #ifdef。 */
+    /* ---- 10-16: 开机锁屏 (10-31 起全版本打包, 原"开发版跳过"设计废弃) ----
+     * 用户 10-31 明确要求锁屏为标准启动流程; 这里创建失败仍回退登录
+     * (防 initramfs 文件损坏的兜底)。 */
     const char *boot_app = "/apps/开机锁屏.qbc";
     {
         /* 10-17: 破案用金丝雀 + 每次创建前 dump boot_app 当前实容 */
@@ -466,7 +465,7 @@ void kmain(handoff_t *handoff) {
     }
     int pid_q = proc_create_from_file_arg("/apps/qithon.bin", boot_app);
     if (pid_q <= 0) {
-        printk("[main] 开机锁屏不可用 (开发版), 直接进登录界面\n");
+        printk("[main] 开机锁屏不可用 (文件缺失/损坏), 回退登录界面\n");
         boot_app = "/apps/登录.qbc";
         pid_q = proc_create_from_file_arg("/apps/qithon.bin", boot_app);
     }

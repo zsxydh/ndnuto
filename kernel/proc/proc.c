@@ -382,7 +382,7 @@ void user_init(const char *path) {
             if (line[i] == ':') { f[fi][fpos] = 0; fi++; fpos = 0; }
             else if (fpos < 126) f[fi][fpos++] = line[i];
         }
-        f[fi][fpos] = 0;
+        if (fi < 4) f[fi][fpos] = 0;   /* fi==4: 4字段已被第4个冒号收尾, 再写即 f[4] 越界 (10-31 修) */
         if (fi < 3) continue;                     /* 字段不全 */
         int uid = 0, neg = 0; const char *q = f[0];
         if (*q == '-') { neg = 1; q++; }

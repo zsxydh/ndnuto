@@ -191,7 +191,15 @@ echo "===== [qithon 宿主机自测 12 (9a): UAC.jky] ====="
 ./qtest_host "../initramfs/apps/UAC.jky"
 echo "===== [宿主机自测 12 结束] ====="
 echo "===== [qithon 宿主机自测 13 (8.23d): 开机锁屏.jky (锁屏轮询不退出属预期, 3s 超时) ====="
-timeout 3 ./qtest_host "../initramfs/apps/开机锁屏.jky" || true
+# 10-31 防线: 原 'timeout 3 ... || true' 曾掩盖运行错误 (let 未定义变量
+# 直接过构建进实机 -> 开机锁屏秒崩 -> idle_hook 拉登录, 用户看到"直接
+# 进登录/锁屏拉不开")。超时豁免保留 (正常路径无限轮询), 但输出内容必查。
+qout13=$(timeout 3 ./qtest_host "../initramfs/apps/开机锁屏.jky" 2>&1) || true
+echo "$qout13"
+if echo "$qout13" | grep -q "运行错误\|语法错误\|加载错误"; then
+  echo "BUILD FAIL: 开机锁屏.jky 宿主自测输出含错误 (10-31 防线拦截)"
+  exit 1
+fi
 echo "===== [宿主机自测 13 结束] ====="
 echo "===== [宿主机自测 4/4 结束] ====="
 
@@ -560,19 +568,15 @@ def main():
             print(f"  [WARN] {qbc} 下载失败: {e}")
     sftp.close()
 
-    # ---- 10-16: 开发版跳过开机锁屏 (照抄 anim.tar "存在即启用" 哲学) ----
-    # initramfs.tar 是 build_initramfs.py 全量 walk initramfs/ 打的,
-    # 故本地删掉 .qbc 就不会进镜像; 内核侧 开机锁屏 创建失败即回退 登录。
-    # 只删这一个文件, 不动 initramfs/ 下其它任何东西。
-    if not release:
-        lock_qbc = os.path.join(ROOT, 'initramfs', 'apps', '开机锁屏.qbc')
-        if os.path.exists(lock_qbc):
-            os.remove(lock_qbc)
-            print("  开发版: 移除 initramfs/apps/开机锁屏.qbc (跳过锁屏, 直接进登录)")
-        else:
-            print("  开发版: 开机锁屏.qbc 本就不存在, 跳过锁屏")
+    # ---- 10-31: 锁屏全版本保留 (用户要求"启动默认开锁屏") ----
+    # 10-16 原设计: 开发版删 开机锁屏.qbc 跳过锁屏直接登录 (照抄 anim.tar
+    # "存在即启用" 哲学)。10-31 用户明确要求锁屏是标准启动流程 (let 崩溃
+    # bug 修复后锁屏体验恢复), 开发版不再移除; 内核侧仍保留创建失败回退
+    # 登录的兜底 (防 initramfs 损坏)。
+    if release:
+        print("  发布版: 保留 开机锁屏.qbc (含开机动画)")
     else:
-        print("  发布版: 保留 开机锁屏.qbc (开机锁屏生效)")
+        print("  开发版: 保留 开机锁屏.qbc (10-31 起锁屏为标准启动流程)")
 
     # ---- 阶段 7: 拷字体进 initramfs/boot/font.ttf (优先雅黑 msyh.ttc, 回退黑体 simhei.ttf)
     print("\n====== 阶段 7: 字体准备 ======")
