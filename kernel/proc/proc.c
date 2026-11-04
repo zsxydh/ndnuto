@@ -912,6 +912,14 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
         }
         ps2_event_t ev;
         if (!ps2_pop_event(&ev)) return 0;
+        /* 10-31f: 壁纸态唤醒 —— 安全模式 + 属主无可见窗口 (登录被最小化后
+         * 的壁纸态) + 属主有最小化窗口: 键盘事件 = 还原 (与点击同语义;
+         * 登录应用无按键绑定本来也只会丢弃)。真锁屏态无最小化窗口,
+         * 事件塞回队头照常给锁屏进程 (按键解锁语义不变)。 */
+        if (wm_secure_active() && wm_secure_owner_windowless()) {
+            if (wm_secure_restore_minimized()) return 0;   /* 事件被唤醒消费 */
+            ps2_push_back(&ev);
+        }
         long r = (long)ev.type | ((long)ev.key << 8) |
                  ((long)(u8)ev.ch << 16) | ((long)ev.ctrl << 24) |
                  ((long)ev.shift << 25);

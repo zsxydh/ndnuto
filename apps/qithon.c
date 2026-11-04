@@ -154,6 +154,7 @@ static int   g_free_n;
 
 /* qval/GC 本体均定义在后 (g_glob 区); 此处仅声明 gc_collect 供 q_strdup */
 static void gc_collect(void);
+static char *q_fmt_i(i64 v);   /* 10-31g: q_strdup 池满诊断用 (定义在格式化区) */
 static char *q_strdup(const char *p, int len) {
     if (len < 0) len = q_strlen(p);
     if (len > 0xFFFF) len = 0xFFFF;               /* 块长上限 (24位字段足够, 防御) */
@@ -189,8 +190,20 @@ static char *q_strdup(const char *p, int len) {
                 return d;
             }
         }
-        if (g_strs_top + STR_HDR + len + 1 > STR_MAX)
+        if (g_strs_top + STR_HDR + len + 1 > STR_MAX) {
+            /* 10-31g: 池满前打池状态 (下次爆池串口直接可见 top/free_n/gc)
+             * —— 诊断自身的 q_fmt_i 若也分配失败会递归 q_fail, 无害 (都终归 exit) */
+            q_sout("[qithon] 池满诊断: top=");
+            { char *s = q_fmt_i((i64)g_strs_top); q_sout(s); }
+            q_sout(" free_n=");
+            { char *s = q_fmt_i((i64)g_free_n); q_sout(s); }
+            q_sout(" gc=");
+            { char *s = q_fmt_i((i64)g_str_gc_runs); q_sout(s); }
+            q_sout(" req=");
+            { char *s = q_fmt_i((i64)len); q_sout(s); }
+            q_sout("\n");
             q_fail("运行错误", "字符串内存池已满 (GC 后仍不足)", 0);
+        }
     }
     char *d = g_strs + g_strs_top + STR_HDR;
     u32 h = STR_MARK | (u32)len;

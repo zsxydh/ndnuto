@@ -60,6 +60,7 @@ int  wm_ctrl_set_pos(int ctrl_id, int x, int y);  /* 0=成功 */
 int  wm_secure_mode(int on, int owner_pid);
 int  wm_secure_active(void);
 int  wm_secure_owner_windowless(void);   /* 10-17: 无窗口锁屏态(yield渲染钩子专用) */
+int  wm_secure_restore_minimized(void);  /* 10-31f: 锁屏态唤醒(还原属主最小化窗口, 点击/键盘共用) */
 long wm_mouse_pos(void);
 
 typedef struct {

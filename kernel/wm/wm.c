@@ -808,6 +808,24 @@ int wm_secure_owner_windowless(void) {
     return 1;
 }
 int wm_secure_owner(void) { return g_secure_pid; }
+/* 10-31f: 锁屏态唤醒 —— 还原属主最小化窗口 (点击/键盘同语义入口)。
+ * 返回 1=还原了一扇 (本次输入被吞); 0=无最小化窗口 (真锁屏, 不动)。 */
+int wm_secure_restore_minimized(void) {
+    for (int i = 0; i < g_win_count; i++) {
+        wm_window_t *win = &g_windows[i];
+        if (!win->visible || win->dead || win->plain) continue;
+        if (win->owner_pid != g_secure_pid) continue;
+        if (win->minimized) {
+            win->minimized = 0;
+            z_push(i);
+            g_active = win;
+            wm_mark_dirty();
+            printk("[wm] 锁屏态唤醒 -> 还原属主最小化窗口 win%d\n", i + 1);
+            return 1;
+        }
+    }
+    return 0;
+}
 /* 8.23d: 鼠标实时位置 (锁屏壁纸划动检测; SYS_mouse_pos) */
 long wm_mouse_pos(void) {
     /* 10-31: 高 8 位打包鼠标按键 (bit24=左 bit25=右) —— 锁屏手势需判"按住",
@@ -1102,22 +1120,11 @@ void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
                 if (hit_win(win, mx, my)) ok = 1;
             }
             if (!ok) {
-                if (pressed) {
-                    for (int i = 0; i < g_win_count; i++) {
-                        wm_window_t *win = &g_windows[i];
-                        if (!win->visible || win->dead || win->plain) continue;
-                        if (win->owner_pid != g_secure_pid) continue;
-                        if (win->minimized) {
-                            win->minimized = 0;
-                            z_push(i);
-                            g_active = win;
-                            wm_mark_dirty();
-                            printk("[wm] 锁屏态点击 -> 还原属主最小化窗口 win%d\n",
-                                   i + 1);
-                            break;
-                        }
-                    }
-                }
+                /* 10-31c: 属主有最小化窗口 (登录被最小化后的壁纸态) ->
+                 * 点击任意处 = 还原它 ("点击继续"; 安全模式任务栏隐藏,
+                 * 没有别的还原入口, 用户曾被困死在假锁屏);
+                 * 无最小化窗口 (真锁屏进程) -> 维持整吞 (不干扰手势/按键)。 */
+                if (pressed) wm_secure_restore_minimized();
                 return;
             }
         }
