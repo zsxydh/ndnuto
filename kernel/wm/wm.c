@@ -1097,6 +1097,17 @@ void wm_render(void) {
     }
 }
 
+/* 10-31h: 落点是否在安全属主的某个可见窗口内 */
+static int secure_hit_owner_win(int mx, int my) {
+    for (int i = 0; i < g_win_count; i++) {
+        wm_window_t *win = &g_windows[i];
+        if (!win->visible || win->dead || win->minimized) continue;
+        if (win->owner_pid != g_secure_pid) continue;
+        if (hit_win(win, mx, my)) return 1;
+    }
+    return 0;
+}
+
 /* ---- 事件处理 ---- */
 void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
     int pressed  = (btn & 1) && !(prev_btn & 1);   /* 按下边沿 */
@@ -1106,38 +1117,44 @@ void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
     /* 8.23d: 安全模式 —— 只允许属主进程的窗口响应; 任何其他输入(任务栏/
      * 壁纸/图标层/别人的窗口)全部吞掉; 鼠标划动仍被上层的取鼠标位置 记录。 */
     if (g_secure_mode) {
-        if (pressed || rpressed) {
-            /* 落点在属主窗口内: 放行给下方逻辑; 否则:
-             * 10-31: 属主有最小化窗口 (登录被最小化后的壁纸态) ->
-             *   点击任意处 = 还原它 ("点击继续"; 安全模式任务栏隐藏,
-             *   没有别的还原入口, 用户曾被困死在假锁屏);
-             * 无最小化窗口 (真锁屏进程) -> 维持整吞 (不干扰手势/按键)。 */
-            int ok = 0;
-            for (int i = 0; i < g_win_count && !ok; i++) {
-                wm_window_t *win = &g_windows[i];
-                if (!win->visible || win->dead || win->minimized) continue;
-                if (win->owner_pid != g_secure_pid) continue;
-                if (hit_win(win, mx, my)) ok = 1;
-            }
-            if (!ok) {
-                /* 10-31c: 属主有最小化窗口 (登录被最小化后的壁纸态) ->
-                 * 点击任意处 = 还原它 ("点击继续"; 安全模式任务栏隐藏,
-                 * 没有别的还原入口, 用户曾被困死在假锁屏);
-                 * 无最小化窗口 (真锁屏进程) -> 维持整吞 (不干扰手势/按键)。 */
-                if (pressed) wm_secure_restore_minimized();
+        /* 10-31h: 壁纸态手势唤醒 —— 与真锁屏交互统一: 属主窗口全部最小化
+         * 后的壁纸态, 按住向上滑 >=120px 才还原 (原"一点就开"被用户嫌
+         * "锁屏形同虚设"); 键盘唤醒保留 (SYS_key_poll 拦截)。
+         * g_wake_drag_sy 按下点; 按下后首帧大跳(>100px, VMware grab 同步)
+         * 重定起点; 松开/右键即放弃。 */
+        static int g_wake_dragging = 0, g_wake_drag_sy = 0, g_wake_drag_armed = 0;
+        if (pressed) {
+            if (!secure_hit_owner_win(mx, my)) {
+                g_wake_dragging = 1;
+                g_wake_drag_sy = my;
+                g_wake_drag_armed = 0;
                 return;
             }
         }
-        /* released 在属主窗口内才走 (否则吞) */
+        /* 右键: 属主窗口外吞 (原 8.23d 语义), 窗口内放行给后面右键逻辑 */
+        if (rpressed) {
+            g_wake_dragging = 0;
+            if (!secure_hit_owner_win(mx, my)) return;
+        }
+        /* released 在属主窗口内才走 (否则吞); 属主窗口外松开 = 手势放弃 */
         if (released) {
-            int ok = 0;
-            for (int i = 0; i < g_win_count && !ok; i++) {
-                wm_window_t *win = &g_windows[i];
-                if (!win->visible || win->dead || win->minimized) continue;
-                if (win->owner_pid != g_secure_pid) continue;
-                if (hit_win(win, mx, my)) ok = 1;
+            if (!secure_hit_owner_win(mx, my)) { g_wake_dragging = 0; return; }
+        }
+        /* 手势进行中: 按住移动持续来此 (无 pressed/released 边沿) */
+        if (g_wake_dragging) {
+            if (btn & 1) {
+                if (!g_wake_drag_armed) {
+                    /* 按下后首帧: 相对起点大跳 (grab 坐标同步) -> 重定起点 */
+                    if (g_wake_drag_sy - my > 100 || my - g_wake_drag_sy > 100)
+                        g_wake_drag_sy = my;
+                    g_wake_drag_armed = 1;
+                } else if (g_wake_drag_sy - my >= 120) {
+                    g_wake_dragging = 0;
+                    wm_secure_restore_minimized();
+                }
+            } else {
+                g_wake_dragging = 0;   /* 松开: 未达成即放弃 */
             }
-            if (!ok) return;
         }
     }
 
