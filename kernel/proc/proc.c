@@ -1408,6 +1408,12 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
         /* 8.23d: 鼠标位置 x|y<<12 (锁屏壁纸划动检测) */
         return wm_mouse_pos();
 
+    case SYS_mouse_warp:
+        /* 10-31i: 设鼠标位置(x,y) —— 锁屏手势解锁后光标归中 (exec 渲染
+         * 断档期间手部余动聚合不再把光标顶到屏角, 用户观感"惯性") */
+        wm_mouse_warp((int)a1, (int)a2);
+        return 0;
+
     case SYS_sleep_ms: {
         /* 8.23f: 毫秒睡眠 —— hlt 等 IRQ0, 每 tick 查抢占 (10ms 粒度)。
          * 之前 稍等(ms) 实为纯 yield, 参数被无视 → 所有等待循环全速忙轮询,

@@ -62,6 +62,7 @@ int  wm_secure_active(void);
 int  wm_secure_owner_windowless(void);   /* 10-17: 无窗口锁屏态(yield渲染钩子专用) */
 int  wm_secure_restore_minimized(void);  /* 10-31f: 锁屏态唤醒(还原属主最小化窗口, 点击/键盘共用) */
 long wm_mouse_pos(void);
+void wm_mouse_warp(int x, int y);      /* 10-31i: 光标归中 (锁屏手势解锁后) */
 
 typedef struct {
     int  x, y, w, h;          /* 窗口外框 (含标题栏) */

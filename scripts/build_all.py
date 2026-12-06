@@ -4,7 +4,7 @@
 """
 import paramiko, os, sys, shutil, subprocess
 
-LINUX_HOST = '192.168.2.100'
+LINUX_HOST = '192.168.101.150'  # 2026-11-08: 宿主 LAN 换到 192.168.101.x, 构建机 ens33 加了该网段别名 (原 192.168.2.100 已不可达)
 LINUX_USER = 'zhangky'
 LINUX_PASS = '123123'
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

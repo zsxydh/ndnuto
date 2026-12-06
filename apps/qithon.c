@@ -1647,6 +1647,8 @@ enum { NA_LEN, NA_TYPE, NA_TOINT, NA_TOFLOAT, NA_TOSTR, NA_TOBOOL, NA_RAND,
     NA_SECURE, NA_MPOS,
     /* 8.23f: 真睡 (锁屏唤醒循环/待应用循环用, 根治忙轮询) */
     NA_SLEEPM,
+    /* 10-31i: 设鼠标位置 (锁屏手势解锁后光标归中) */
+    NA_MWARP,
     NAT_COUNT };
 static const char *NATS[NAT_COUNT] = {
     "长度", "类型", "转整数", "转浮点数", "转字符串", "转布尔值",
@@ -1674,6 +1676,7 @@ static const char *NATS[NAT_COUNT] = {
     "提权启动", "改权限", "查权限", "取控件位置", "移动控件",
     "安全模式", "取鼠标位置",
     "等待",
+    "设鼠标位置",
 };
 
 /* ---- 10-31 性能优化: native 名哈希桶 ----
@@ -1771,6 +1774,7 @@ static long q_ctrl_get_pos(long ctrl);
 static long q_ctrl_set_pos(long ctrl, long x, long y);
 static long q_secure_mode(long on);   /* 8.23d: UAC/锁屏安全模式 */
 static long q_mouse_pos(void);        /* 8.23d: 鼠标位置 (锁屏划动检测) */
+static long q_mouse_warp(long x, long y);  /* 10-31i: 光标归中 (锁屏解锁) */
 static long q_sleep_ms(long ms);      /* 8.23f: 真睡 (根治忙轮询) */
 /* 注: 规范原名『幂运算』以保留字『幂』开头, 词法无法作标识符, 故更名『求幂』 */
 
@@ -2284,6 +2288,12 @@ static qval native_exec(int id, qval *argv, int argc, u32 line) {
         if (m < 0) m = 0;
         if (m > 5000) m = 5000;
         return qint(q_sleep_ms(m));
+    }
+    case NA_MWARP: {
+        /* 设鼠标位置(横, 纵) —— 10-31i: 锁屏手势解锁后光标归中
+         * (exec 渲染断档期间手部余动聚合曾把光标顶到屏角, 用户观感"惯性") */
+        if (argc != 2) q_fail("运行错误", "『设鼠标位置』需要 2 个参数", line);
+        return qint(q_mouse_warp(ival_of(argv[0]), ival_of(argv[1])));
     }
     }
     q_fail("运行错误", "未知的内建函数", line);
@@ -3314,6 +3324,7 @@ static void qbc_fixup_offsets_to_ptrs(void) {
 #define SYS_disk_del     80         /* 9a 续: disk_del(name) (UAC 清请求; 45=win_input 已占) */
 #define SYS_secure_mode  77         /* 8.23d: secure_mode(1/0) UAC/锁屏安全模式 */
 #define SYS_mouse_pos    78         /* 8.23d: mouse_pos() -> x|y<<12 */
+#define SYS_mouse_warp  81         /* 10-31i: mouse_warp(x,y) 光标归中 (锁屏解锁; 79=sleep_ms, 80=disk_del 已占) */
 #define SYS_sleep_ms     79         /* 8.23f: sleep_ms(ms) hlt 真睡 (根治忙轮询烧 CPU) */
 #define SYS_win_input    45         /* 8.8: 输入框控件 */
 #define SYS_win_image    46         /* 8.8: 图片控件 */
@@ -3546,6 +3557,9 @@ static long q_secure_mode(long on) {
 }
 static long q_mouse_pos(void) {
     return sys3(SYS_mouse_pos, 0, 0, 0);
+}
+static long q_mouse_warp(long x, long y) {
+    return sys3(SYS_mouse_warp, x, y, 0);
 }
 static long q_sleep_ms(long ms) {
     return sys3(SYS_sleep_ms, ms, 0, 0);
@@ -3797,6 +3811,7 @@ static long q_secure_mode(long on) {   /* 8.23d: host 桩 (静默, 防锁屏自�
 static long q_mouse_pos(void) {        /* 8.23d: host 桩 (静默: 锁屏自测循环百万次调用, 不能 printf) */
     return 512 | (384L << 12);
 }
+static long q_mouse_warp(long x, long y) { (void)x; (void)y; return 0; }  /* 10-31i: host 桩 (静默) */
 static long q_sleep_ms(long ms) {     /* 8.23f: host 桩 (静默防刷屏; 宿主无需真睡) */
     (void)ms; return 0;
 }

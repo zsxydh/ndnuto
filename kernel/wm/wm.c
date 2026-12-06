@@ -834,6 +834,16 @@ long wm_mouse_pos(void) {
     return (long)g_mouse_x | ((long)g_mouse_y << 12) |
            ((long)(g_mouse_buttons & 3) << 24);
 }
+/* 10-31i: 设鼠标位置 —— 锁屏手势解锁后光标归中 (exec 渲染断档期间
+ * 手部余动聚合不再顶到屏角, 用户观感"惯性"); 边界钳制同渲染管线。 */
+void wm_mouse_warp(int x, int y) {
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x >= fb_width())  x = fb_width() - 1;
+    if (y >= fb_height()) y = fb_height() - 1;
+    g_mouse_x = x;
+    g_mouse_y = y;
+}
 
 /* 8.17: 鼠标是否在某个可拉伸窗口的右下角缩放区 (18×18)。
  * 在 wm_sys_poll 渲染管线决定光标形状用: 命中 → 双向箭头, 否则普通箭头。 */
@@ -1123,8 +1133,11 @@ void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
          * g_wake_drag_sy 按下点; 按下后首帧大跳(>100px, VMware grab 同步)
          * 重定起点; 松开/右键即放弃。 */
         static int g_wake_dragging = 0, g_wake_drag_sy = 0, g_wake_drag_armed = 0;
+        static u64 g_wake_drag_tick = 0;   /* 10-31j: 按住计时起点 */
         if (pressed) {
             if (!secure_hit_owner_win(mx, my)) {
+                if (!g_wake_dragging)
+                    g_wake_drag_tick = proc_tick_total();
                 g_wake_dragging = 1;
                 g_wake_drag_sy = my;
                 g_wake_drag_armed = 0;
@@ -1150,7 +1163,13 @@ void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
                     g_wake_drag_armed = 1;
                 } else if (g_wake_drag_sy - my >= 120) {
                     g_wake_dragging = 0;
-                    wm_secure_restore_minimized();
+                    /* 10-31j: 位移达标但按住不足 20 tick(200ms) = 快速甩动,
+                     * 本次手势作废 (必须松开重按), 与真锁屏脚本语义一致。 */
+                    if (proc_tick_total() - g_wake_drag_tick >= 20) {
+                        /* 10-31i: 还原成功后光标归中 (余动聚合不再顶到屏角) */
+                        if (wm_secure_restore_minimized())
+                            wm_mouse_warp(fb_width() / 2, fb_height() / 2);
+                    }
                 }
             } else {
                 g_wake_dragging = 0;   /* 松开: 未达成即放弃 */
