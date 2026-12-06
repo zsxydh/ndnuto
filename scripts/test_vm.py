@@ -1,4 +1,17 @@
 #!/usr/bin/env python3
+
+# Copyright (C) 2026 zsxydh
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """test_vm.py - GRND VM 一键自动验证 (免手动关机, 免阻塞)
 
 流程: 停旧 VM -> 后台(nogui)启动 -> 等待 wait 秒 -> 自动 stop VM -> 打印串口日志 -> 按关键字判定结果

@@ -1,4 +1,17 @@
 #!qithon
+
+# Copyright (C) 2026 zsxydh
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 # NDNUTO UAC 安全界面 (9a): 普通用户点未授权应用时桌面拉起本应用
 # 对话: 黑屏遮罩 + 中央窗口 "此操作需要管理员权限"; 输管理员口令:
 #   正确 -> 提权启动(目标) 以 uid0 启动; 错误 -> 提示重试/取消

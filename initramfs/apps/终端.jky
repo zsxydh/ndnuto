@@ -1,4 +1,17 @@
 #!qithon
+
+# Copyright (C) 2026 zsxydh
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 # NDNUTO 终端 v1 (阶段 8.11) —— Linux 风格命令行 (命令照抄 Linux)
 # 命令: help ls cd pwd cat echo clear date whoami uname ps kill df touch
 # 输入: 窗口置顶时直接打字 (键盘焦点路由), 回车执行, 退格删除

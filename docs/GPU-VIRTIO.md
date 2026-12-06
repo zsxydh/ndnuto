@@ -1,3 +1,15 @@
+# Copyright (C) 2026 zsxydh
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 # GPU virtio-gpu 路线 — 状态归档（暂停 @ 2026-10-13）
 
 > **状态：暂停。** 代码全部保留在生产树中（不回退、不删除），仅停用 QEMU 验收腿。

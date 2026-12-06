@@ -1,4 +1,17 @@
 #!qithon
+
+# Copyright (C) 2026 zsxydh
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 # NDNUTO 任务管理器 (阶段 8.11 修订)
 # 列出全部存活进程 (首行=内核伪进程 pid 0, 可选中), 点行选中高亮 (持久选中)
 # 右键窗口 -> 弹菜单 (结束选中进程/刷新列表); 点空白关菜单

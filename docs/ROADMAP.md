@@ -1,3 +1,15 @@
+# Copyright (C) 2026 zsxydh
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 # GRND 系统总路线图（全中文 · qithon 应用语言）
 
 > 本文档是系统的**总体实施路线**，覆盖：完成 UEFI→内核接管（第一步）、鼠标键盘底层、qithon 文件管理器，以及"系统全中文"的约定。

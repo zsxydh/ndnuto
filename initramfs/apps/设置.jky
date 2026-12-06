@@ -1,4 +1,17 @@
 #!qithon
+
+# Copyright (C) 2026 zsxydh
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 # NDNUTO 设置 (阶段 8.16 全面 JUI 化): 界面全部由 .jui 图层提供
 # 系统名称从顶部状态栏移到这里 (用户要求: 状态栏撤掉, 名称进 设置-关于)
 # 三层布局: layer=导航 (切换按钮) / layer=外观 (字号) / layer=关于 (系统信息)

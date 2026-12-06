@@ -1,3 +1,15 @@
+# Copyright (C) 2026 zsxydh
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 # 字体与编码方案 — TTF 矢量字体 + UTF-8 全链路（阶段 7）
 
 > 本文是阶段 7 的实施依据。目标一句话：**抛弃 GOP 时代的 HZK16 点阵 + GB2312，内核自研 TTF 矢量字体引擎（任意字号、抗锯齿、Unicode 全覆盖），全系统文本统一 UTF-8，文字更全更好看。**

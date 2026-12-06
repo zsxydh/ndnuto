@@ -1,3 +1,15 @@
+# Copyright (C) 2026 zsxydh
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 # 用户与权限管理设计（阶段 9，先文档后实现）
 
 > 本文是阶段 9 的实施依据。用户明确要求**先写文档再动代码**。目标：**用户表 + 登录会话 + 权限位；登录界面与用户管理应用用 qithon 写，系统应用全部基于 qithon。**

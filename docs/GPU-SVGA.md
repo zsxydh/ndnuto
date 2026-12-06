@@ -1,3 +1,15 @@
+# Copyright (C) 2026 zsxydh
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 # GPU 渲染方案 — VMware SVGA II 2D 加速（阶段 8.7 文档）
 
 > 用户指示"难就写文档"。VMware SVGA II 驱动评估为阶段级工程量（≈ 阶段 7 字体引擎），本文出方案，实施归后续阶段。目标一句话：**用 VMware 虚拟 GPU（SVGA II）的 2D 加速 blit 替代 CPU 软渲染整屏刷，窗口/字体绘制走硬件命令队列。**

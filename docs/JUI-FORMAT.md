@@ -1,3 +1,15 @@
+# Copyright (C) 2026 zsxydh
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 # JUI — 可视化 UI 格式与编辑器方案（阶段 8.8）
 
 > 目标一句话：**Windows 上跑一个图形化 UI 编辑器（拖放设计），编译出 `.jui` 文件（本质=压缩容器+首尾对调加密），GRND 系统端只负责加载渲染；应用代码（qithon）可引用 `.jui` 里的按钮/输入框/图片等控件**。从此应用 UI 由用户自己画，不再由 AI 手写坐标。
