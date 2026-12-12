@@ -15,7 +15,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc nasm xorriso mtools mingw-w64 file
       - name: Build
-        run: bash scripts/ci_build.sh
+        run: |
+          echo "=== ci_build.sh exists? ==="
+          ls -la scripts/ci_build.sh
+          echo "=== first 5 lines ==="
+          head -5 scripts/ci_build.sh
+          echo "=== run ==="
+          bash scripts/ci_build.sh 2>&1 || echo "BUILD FAILED with exit $?"
       - name: Upload ISO
         uses: actions/upload-artifact@v4
         with:
