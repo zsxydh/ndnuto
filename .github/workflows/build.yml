@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # 钉死 24.04: GCC 13.2 与旧构建机完全一致 (ubuntu-latest=26.04/GCC15 的产物 VM 里 kmain+0x33 #UD)
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
