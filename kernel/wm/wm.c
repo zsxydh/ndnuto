@@ -85,6 +85,7 @@ static void z_drop(int idx) {
 
 /* ---- 阶段 6: syscall 支撑 ---- */
 static int g_dirty = 1;             /* 需要重绘 (含鼠标) */
+static int g_kb_dirty_win = -1;    /* 10-31j: 键盘输入只重绘该窗口 (省全屏 wm_render) */
 static int g_click_ctrl = 0;        /* 点击锁存: 控件 1 基编号, 0=无 */
 
 /* ---- 阶段 8.1: 右键 / 空白点击事件锁存 (wm_sys_poll 报 -2/-3) ---- */
@@ -356,7 +357,7 @@ int wm_poll_key_input(long pid) {
         }
         if (!eaten) { ps2_push_back(&ev); break; }
     }
-    if (updated) wm_mark_dirty();
+    if (updated) g_kb_dirty_win = wi;   /* 10-31j: 只标该窗口脏, 不全屏 */
     return updated;
 }
 
@@ -1748,19 +1749,21 @@ long wm_sys_poll(long pid) {
     if (g_active && g_active->dragging) g_dirty = 1;   /* 拖动中窗口在动 */
     if (!g_secure_mode) startmenu_hover_check();  /* 9a: 悬停自动开 (安全模式下禁) */
 
-    if (moved || g_dirty) {
-        /* 阶段 8.10 性能: 内容变化才全量渲染+flip; 鼠标移动只做箭头局部更新
-         * (直写真实屏 32×32 save/restore/draw, 不再每次整屏重绘 —— 之前
-         * 每动一下鼠标就 fb_clear+全部窗口渲染+字体绘制+整屏 flip, 是
-         * 多进程轮询下 CPU 第一大户, 键盘响应慢的直接原因)。
-         * 双缓冲下屏/offscreen 均存窗口层, offscreen 无箭头: dirty 重渲染
-         * flip 覆盖旧箭头后直写新箭头; 纯移动时局部擦旧画新, 状态自洽。
-         * 8.21 硬件光标激活时: 光标由 virtio 设备叠加层渲染, 跳过软件
-         * save/restore/draw (省三步直写 + 省纯移动帧 TRANSFER), 只发
-         * MOVE(纯移动)/UPDATE(形状切换) 小命令; VMware/GOP 恒走软件路径。 */
+    if (moved || g_dirty || g_kb_dirty_win >= 0) {
+        /* 10-31j: 键盘输入只重绘有输入框的窗口 (不全屏 wm_render);
+         * 鼠标/时钟/其他仍走全屏路径 */
         int hw_cur = virtio_gpu_hw_cursor_active();
         if (fb_can_flip()) {
-            if (g_dirty || g_secure_mode) {
+            if (g_kb_dirty_win >= 0 && !g_dirty && !g_secure_mode) {
+                /* 只重绘该窗口 (offscreen 已有上一帧内容, 仅覆盖该窗口区域);
+                 * g_dirty/g_secure_mode 置位时走全屏路径 (鼠标也动了/锁屏) */
+                int kbw = g_kb_dirty_win;
+                g_kb_dirty_win = -1;
+                fb_set_target(fb_offscreen());
+                draw_window(&g_windows[kbw]);
+                fb_set_target(fb_screen());
+                fb_flip();
+            } else if (g_dirty || g_secure_mode) {
                 /* 8.23m: 安全模式下纯移动也整帧重画 (开销可忽略, 锁屏场景)。
                  * 10-16: 删掉原"先画一块 0x101010 纯黑擦旧箭头" —— 那是给纯黑
                  * 锁屏准备的; 换成照片壁纸后它会在壁纸上留下黑色方块拖尾
