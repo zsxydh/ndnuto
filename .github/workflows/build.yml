@@ -1,39 +1,17 @@
-# Copyright (C) 2026 zsxydh
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-# You should have received a copy of the GNU General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-name: NDNUTO Build (Linux)
+name: NDNUTO Build
 
 on:
   push:
-    branches: [main]          # push main 即构建 ("下次直接 github 工作流构建")
-  workflow_dispatch:          # 手动触发 (GitHub UI: Run workflow, 可选 --release)
-    inputs:
-      release:
-        description: '发布版 (含开机动画 anim.tar)'
-        required: false
-        default: 'false'
-  repository_dispatch:        # API 触发 (需 PAT: repo + actions:read)
-    types: [trigger_build]
+    branches: [main]
+  workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-latest    # 重点: Linux 构建 (构建链为 Linux 工具链)
-    outputs:
-      result: ${{ job.result }}
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Restore toolchain cache (apt 包缓存)
+      - name: Restore apt cache
         uses: actions/cache@v4
         with:
           path: /var/cache/apt/archives
@@ -44,95 +22,37 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gcc nasm xorriso mtools mingw-w64 file
+          sudo apt-get install -y gcc nasm xorriso mtools mingw-w64 file
 
-      - name: Build (bootloader + kernel + apps + host 自测 + qbc + ISO)
-        id: build
-        run: |
-          if [ "${{ github.event.inputs.release }}" = "true" ]; then
-            bash scripts/ci_build.sh --release
-          else
-            bash scripts/ci_build.sh
-          fi
+      - name: Restore compilation cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            bootloader
+            kernel
+            apps
+            initramfs/apps
+          key: compile-${{ runner.os }}-${{ hashFiles('bootloader/*.c', 'bootloader/*.asm', 'kernel/**/*.c', 'kernel/**/*.S', 'kernel/**/*.h', 'kernel/kernel.ld', 'apps/*.c', 'apps/user.ld', 'initramfs/apps/*.jky') }}
+          restore-keys: |
+            compile-${{ runner.os }}-
 
-      - name: Upload artifacts (grnd2.iso + kernel.elf)
+      - name: Build
+        run: bash scripts/ci_build.sh
+
+      - name: Upload ISO
         uses: actions/upload-artifact@v4
         with:
-          name: grnd2-${{ github.sha }}
-          path: |
-            grnd2.iso
-            kernel/kernel.elf
+          name: grnd2-iso
+          path: grnd2.iso
           retention-days: 14
-          if-no-files-found: error
 
-      - name: Read version from version.txt
-        id: ver
-        run: |
-          VER=$(grep -oP 'v\K[0-9]+\.[0-9]+' initramfs/boot/version.txt | head -1)
-          if [ -z "$VER" ]; then VER="0.0"; fi
-          echo "version=$VER" >> $GITHUB_OUTPUT
-          echo "::notice::版本号: $VER"
-
-      - name: Create GitHub Release (tag + release 一步)
+      - name: Create Release
         uses: softprops/action-gh-release@v2
         if: github.ref_type == 'branch' && github.ref_name == 'main'
         with:
-          tag_name: ${{ steps.ver.outputs.version }}
-          name: NDNUTO v${{ steps.ver.outputs.version }}
-          files: |
-            grnd2.iso
-            kernel/kernel.elf
-          body: |
-            NDNUTO v${{ steps.ver.outputs.version }} 构建产物
-
-            - 输入框提速 (键盘只重绘该窗口不全屏)
-            - 锁屏手势/按键/光标归中
-            - qithon 解释器提速 (双哈希)
-            - GitHub Actions CI 构建链
-
+          tag_name: 0.2
+          name: NDNUTO v0.2
+          files: grnd2.iso
+          body: NDNUTO v0.2 build
           draft: false
           prerelease: false
-
-  notify:
-    needs: build
-    runs-on: ubuntu-latest
-    if: always() && needs.build.result == 'failure'
-    steps:
-      - name: Webhook 传送构建错误
-        env:
-          WEBHOOK_URL: ${{ secrets.NDNUTO_WEBHOOK_URL }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Secrets 未配置时跳过 (不阻塞工作流)
-          if [ -z "$WEBHOOK_URL" ]; then
-            echo "::warning::NDNUTO_WEBHOOK_URL secret 未配置, 跳过 webhook"
-            exit 0
-          fi
-          # 拉取失败 Job/步骤名 (GITHUB_TOKEN 只读权限够用)
-          JOBS=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
-            "${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs")
-          FAILED_STEPS=$(echo "$JOBS" | python3 -c "
-import json,sys
-d=json.load(sys.stdin)
-for j in d.get('jobs',[]):
-    if j.get('conclusion')=='failure':
-        for s in j.get('steps',[]):
-            if s.get('conclusion')=='failure':
-                print('- %s / %s' % (j['name'], s['name']))
-" 2>/dev/null || echo "- (日志拉取失败, 见 run 页面)")
-          BODY=$(python3 -c "
-import json
-body = {
-  'msg': 'NDNUTO 构建失败',
-  'repo': '${{ github.repository }}',
-  'ref': '${{ github.ref }}',
-  'run_url': '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}',
-  'failed_steps': '''$FAILED_STEPS''',
-}
-print(json.dumps(body, ensure_ascii=False))
-")
-          curl -sS -X POST -H 'Content-Type: application/json' \
-            -d "$BODY" "$WEBHOOK_URL"
-          echo ""
-          echo "webhook sent"
