@@ -11,30 +11,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Restore apt cache
-        uses: actions/cache@v4
-        with:
-          path: /var/cache/apt/archives
-          key: apt-${{ runner.os }}-${{ hashFiles('scripts/ci_build.sh') }}
-          restore-keys: |
-            apt-${{ runner.os }}-
-
       - name: Install toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc nasm xorriso mtools mingw-w64 file
-
-      - name: Restore compilation cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            bootloader
-            kernel
-            apps
-            initramfs/apps
-          key: compile-${{ runner.os }}-${{ hashFiles('bootloader/*.c', 'bootloader/*.asm', 'kernel/**/*.c', 'kernel/**/*.S', 'kernel/**/*.h', 'kernel/kernel.ld', 'apps/*.c', 'apps/user.ld', 'initramfs/apps/*.jky') }}
-          restore-keys: |
-            compile-${{ runner.os }}-
 
       - name: Build
         run: bash scripts/ci_build.sh
@@ -46,9 +26,19 @@ jobs:
           path: grnd2.iso
           retention-days: 14
 
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.ref_type == 'branch' && github.ref_name == 'main' && needs.build.result == 'success'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download ISO artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: grnd2-iso
+          path: .
       - name: Create Release
         uses: softprops/action-gh-release@v2
-        if: github.ref_type == 'branch' && github.ref_name == 'main'
         with:
           tag_name: 0.2
           name: NDNUTO v0.2
