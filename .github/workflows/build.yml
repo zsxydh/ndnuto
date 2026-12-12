@@ -10,39 +10,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - name: Install toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc nasm xorriso mtools mingw-w64 file
-
       - name: Build
         run: bash scripts/ci_build.sh
-
       - name: Upload ISO
         uses: actions/upload-artifact@v4
         with:
           name: grnd2-iso
           path: grnd2.iso
           retention-days: 14
-
-  release:
-    needs: build
-    runs-on: ubuntu-latest
-    if: github.ref_type == 'branch' && github.ref_name == 'main' && needs.build.result == 'success'
-    steps:
-      - uses: actions/checkout@v4
-      - name: Download ISO artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: grnd2-iso
-          path: .
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: 0.2
-          name: NDNUTO v0.2
-          files: grnd2.iso
-          body: NDNUTO v0.2 build
-          draft: false
-          prerelease: false
