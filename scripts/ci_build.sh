@@ -175,6 +175,12 @@ echo ""
 echo "  Sections:"
 $OBJCOPY -O binary --only-section=.text kernel.elf /dev/null 2>&1 || true
 $OBJDUMP -h kernel.elf 2>&1 | head -20 || true
+# 12-12: VM 崩溃在 kmain+0x33 (#UD) —— 直接把 kmain 入口反汇编打进日志比对
+echo ""
+echo "  ---- kmain disasm (crash at entry+0x33) ----"
+echo "  gcc: $($CC --version | head -1)"
+$OBJDUMP -d kernel.elf 2>/dev/null | grep -A 30 '<kmain>:' | head -35
+echo "  ---- end kmain disasm ----"
 cp kernel.elf ../iso_contents/boot/kernel.elf
 cd ..
 
