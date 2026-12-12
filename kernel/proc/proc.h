@@ -146,6 +146,9 @@ u64 proc_tick_total(void);
 /* 阶段 8.10: 输入到达唤醒调度 (isr.c 键鼠 IRQ 后调; 立即标记抢占提速键盘响应) */
 void proc_wake_hint(void);
 
+/* PIT IRQ0 定时回调 (isr.c IRQ0 后调; 每 TICKS_PER_SLICE 次 tick 设抢占标志) */
+void pit_irq0_tick(void);
+
 /* ---- 用户地址空间布局 (阶段 5: 多页程序) ----
  * 代码区 192 页 = 768KB @ 0x400000, 放得下 qithon 解释器等大运行时;
  * 程序文件尺寸上限 = 192 页 (参数页已挪出代码区, 见下方 8.14 注) */
