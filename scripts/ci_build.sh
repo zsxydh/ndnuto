@@ -19,6 +19,7 @@
 # 用法: bash scripts/ci_build.sh [--release]
 #   --release: 打包开机动画 anim.tar (需仓库根存在该文件; 开发版省略)
 set -e
+trap 'echo "ERROR at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(dirname "$0")/.."     # 仓库根
 RELEASE=0
 if [ "$1" = "--release" ]; then RELEASE=1; fi

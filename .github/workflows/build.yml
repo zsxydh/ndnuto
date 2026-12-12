@@ -15,17 +15,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc nasm xorriso mtools mingw-w64 file
       - name: Build
-        continue-on-error: true
-        run: bash scripts/ci_build.sh > /tmp/build.log 2>&1 || true
-
-      - name: Upload build log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: /tmp/build.log
-          if-no-files-found: warn
-
+        run: |
+          bash scripts/ci_build.sh 2>&1 || echo "BUILD_EXIT=$?"
       - name: Upload ISO
         uses: actions/upload-artifact@v4
         with:
