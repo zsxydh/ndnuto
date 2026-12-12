@@ -471,12 +471,12 @@ static void sysmenu_pick(int item) {
     wm_window_t *w = &g_windows[g_sysm_win];
     if (!w->resizable) {   /* 0=最小化 1=关闭 */
         if (item == 0) wm_minimize(w);
-        else if (!(g_secure_mode && w->owner_pid == g_secure_pid)) /* 10-31k */
+        else if (!(wm_secure_active() && w->owner_pid == wm_secure_owner())) /* 10-31k */
             wm_close_window(w);
     } else {
         if (item == 0) { if (w->maximized) wm_restore(w); else wm_maximize(w); }
         else if (item == 1) wm_minimize(w);
-        else if (!(g_secure_mode && w->owner_pid == g_secure_pid)) /* 10-31k: 同✕禁关安全属主 */
+        else if (!(wm_secure_active() && w->owner_pid == wm_secure_owner())) /* 10-31k: 同✕禁关安全属主 */
             wm_close_window(w);
     }
     g_sysm_win = -1;
