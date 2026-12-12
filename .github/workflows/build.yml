@@ -15,13 +15,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc nasm xorriso mtools mingw-w64 file
       - name: Build
-        run: |
-          bash scripts/ci_build.sh > /tmp/build.log 2>&1 || true
-          echo "=== BUILD LOG ==="
-          cat /tmp/build.log
+        continue-on-error: true
+        run: bash scripts/ci_build.sh > /tmp/build.log 2>&1 || true
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: /tmp/build.log
+          if-no-files-found: warn
+
       - name: Upload ISO
         uses: actions/upload-artifact@v4
         with:
           name: grnd2-iso
           path: grnd2.iso
           retention-days: 14
+          if-no-files-found: warn
