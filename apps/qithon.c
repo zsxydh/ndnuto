@@ -2999,6 +2999,7 @@ static int exec_stmt(u32 s) {
                 hb_key_seen++;
                 win_event_dispatch(g_key_binds, "按键事件错误");
             }
+            }
         }
     }
     case NWPACK:
