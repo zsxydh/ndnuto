@@ -440,12 +440,14 @@ static int hit_ctrl(wm_ctrl_t *c, int mx, int my) {
 static int sysmenu_n(wm_window_t *w) { return w->resizable ? 3 : 2; }
 static int g_sysm_win = -1;        /* 目标窗口索引; -1 = 菜单关闭 */
 static int g_sysm_x = 0, g_sysm_y = 0;
+static u64 g_sysm_open_tick = 0;   /* 10-31k: 开启时刻 (滑入动画计时) */
 
 static void sysmenu_close(void) {
     if (g_sysm_win >= 0) { g_sysm_win = -1; wm_mark_dirty(); }
 }
 static void sysmenu_open(int widx, int mx, int my) {
     g_sysm_win = widx;
+    g_sysm_open_tick = proc_tick_total();   /* 10-31k: 滑入动画起点 */
     g_sysm_x = mx;
     if (g_sysm_x > fb_width() - SYSMENU_W) g_sysm_x = fb_width() - SYSMENU_W;
     if (g_sysm_x < 0) g_sysm_x = 0;
@@ -469,30 +471,39 @@ static void sysmenu_pick(int item) {
     wm_window_t *w = &g_windows[g_sysm_win];
     if (!w->resizable) {   /* 0=最小化 1=关闭 */
         if (item == 0) wm_minimize(w);
-        else wm_close_window(w);
+        else if (!(g_secure_mode && w->owner_pid == g_secure_pid)) /* 10-31k */
+            wm_close_window(w);
     } else {
         if (item == 0) { if (w->maximized) wm_restore(w); else wm_maximize(w); }
         else if (item == 1) wm_minimize(w);
-        else wm_close_window(w);
+        else if (!(g_secure_mode && w->owner_pid == g_secure_pid)) /* 10-31k: 同✕禁关安全属主 */
+            wm_close_window(w);
     }
     g_sysm_win = -1;
     wm_mark_dirty();
 }
-/* 画系统菜单 (wm_sys_poll 渲染路径调用, 在任务栏之后 = 永远最顶) */
+/* 画系统菜单 (wm_sys_poll 渲染路径调用, 在任务栏之后 = 永远最顶)
+ * 10-31k 动画: 开启后 ~7 tick (70ms) 从上滑入 14px (二次缓出) */
 static void wm_draw_sysmenu(void) {
     if (g_sysm_win < 0) return;
     wm_window_t *w = &g_windows[g_sysm_win];
     if (w->dead || !w->visible) { g_sysm_win = -1; return; }
     int n = sysmenu_n(w);
     int mw = SYSMENU_W, mh = n * SYSMENU_IH + 8;
-    fb_draw_rect(g_sysm_x, g_sysm_y, mw, mh, 0xF4F4F4);
-    fb_draw_rect(g_sysm_x, g_sysm_y, mw, 1, 0x888888);
-    fb_draw_rect(g_sysm_x, g_sysm_y + mh - 1, mw, 1, 0x888888);
-    fb_draw_rect(g_sysm_x, g_sysm_y, 1, mh, 0x888888);
-    fb_draw_rect(g_sysm_x + mw - 1, g_sysm_y, 1, mh, 0x888888);
+    int slide = 0; {
+        u64 dt = proc_tick_total() - g_sysm_open_tick;
+        if (dt < 7) { int p = (int)dt; slide = 14 - (p * p * 14) / 49; }
+        if (slide < 0) slide = 0;
+    }
+    int sy = g_sysm_y - slide;
+    fb_draw_rect(g_sysm_x, sy, mw, mh, 0xF4F4F4);
+    fb_draw_rect(g_sysm_x, sy, mw, 1, 0x888888);
+    fb_draw_rect(g_sysm_x, sy + mh - 1, mw, 1, 0x888888);
+    fb_draw_rect(g_sysm_x, sy, 1, mh, 0x888888);
+    fb_draw_rect(g_sysm_x + mw - 1, sy, 1, mh, 0x888888);
     int mx = g_mouse_x, my = g_mouse_y;
     for (int i = 0; i < n; i++) {
-        int iy = g_sysm_y + 4 + i * SYSMENU_IH;
+        int iy = sy + 4 + i * SYSMENU_IH;
         int hov = (mx >= g_sysm_x && mx < g_sysm_x + mw &&
                    my >= iy && my < iy + SYSMENU_IH);
         if (hov) fb_draw_rect(g_sysm_x + 2, iy, mw - 4, SYSMENU_IH, 0x3377CC);
@@ -525,6 +536,7 @@ typedef struct {
 static start_app_t g_start_list[START_MAX_APPS];
 static int g_start_apps_n = 0;
 static int g_start_open = 0;
+static u64 g_start_open_tick = 0;   /* 10-31k: 开启时刻 (上滑入动画计时) */
 static int g_start_x = 4, g_start_y = 0, g_start_w = 0, g_start_h = 0;
 static int g_start_hov_idx = -1;        /* 当前悬停应用项 (-1=无) */
 static u64 g_start_hov_since = 0;       /* 悬停起始 tick */
@@ -607,6 +619,7 @@ static void startmenu_close(void) {
 static void startmenu_open(void) {
     startmenu_refresh();
     g_start_open = 1;
+    g_start_open_tick = proc_tick_total();   /* 10-31k: 上滑入动画起点 */
     g_start_w = START_W;
     int rows = (g_start_apps_n + START_COLS - 1) / START_COLS;
     if (rows < 3) rows = 3;
@@ -693,6 +706,13 @@ static void startmenu_hover_check(void) {
 /* 画大开始菜单 (渲染管线最后, sysmenu 之上) */
 static void wm_draw_startmenu(void) {
     if (!g_start_open) return;
+    /* 10-31k 动画: 开启后 ~9 tick (90ms) 自任务栏上滑入 20px (二次缓出)。
+     * 临时平移 g_start_y 绘制, 画完还原 —— 命中逻辑不受影响 (动画短于人反应) */
+    int save_y = g_start_y;
+    {
+        u64 dt = proc_tick_total() - g_start_open_tick;
+        if (dt < 9) { int p = (int)dt; g_start_y += 20 - (p * p * 20) / 81; }
+    }
     int mw = g_start_w, mh = g_start_h;
     fb_draw_rect(g_start_x, g_start_y, mw, mh, 0x20202C);
     fb_draw_rect(g_start_x, g_start_y, mw, 1, 0x4A90E2);
@@ -737,6 +757,7 @@ static void wm_draw_startmenu(void) {
         font_draw_text_sz(bx + (bw - 6 - tw) / 2, by + 8, t,
                           0xFFFFFF, hov ? 0x4A90E2 : 0x2A2A3E, 16);
     }
+    g_start_y = save_y;   /* 10-31k: 还原滑入平移 */
 }
 
 /* 阶段 8.14: 鼠标是否悬停在控件内 (SYS_ctrl_hover -> 检测按钮语法)
@@ -1371,7 +1392,15 @@ void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
              * !win->maximized 里, 窗口一全屏 就点不了 (还原/关闭全失灵,
              * 用户反馈"全屏之后不能再缩小也不能关闭")。只把拖动留在限制内。 */
             if (!win->plain && hit_titlebar(win, mx, my)) {
-                if (hit_btn_close(win, mx, my)) { wm_close_window(win); return; }
+                if (hit_btn_close(win, mx, my)) {
+                    /* 10-31k: 安全模式下禁止 ✕ 关属主窗口 —— 登录/UAC 被关 =
+                     * 会话终结, idle_hook 重启登录 = 焦点丢失 + 疯狂重启循环
+                     * (用户实测: 打字中窗口被关, 连环自杀重启 21 次)。
+                     * 导航走应用自己的按钮 (返回锁屏等)。 */
+                    if (g_secure_mode && win->owner_pid == g_secure_pid)
+                        return;
+                    wm_close_window(win); return;
+                }
                 /* 8.17: 不可拉伸窗口无最大化键 —— hit_btn_max 永不命中 (键位不在) */
                 if (win->resizable && hit_btn_max(win, mx, my))   {
                     if (win->maximized) wm_restore(win); else wm_maximize(win);
@@ -1737,13 +1766,21 @@ long wm_sys_poll(long pid) {
     int btn = g_mouse_buttons;
     int moved = (mx != cmx || my != cmy);
     if (btn != prev_btn) g_dirty = 1;          /* 按下高亮变化 */
-    /* 阶段 8: 状态栏时钟每秒走一格 -> 自动标脏 (双缓冲下无闪烁) */
+    /* 阶段 8: 状态栏时钟每秒走一格 -> 自动标脏 */
     static u64 last_sec_tick = 0;
     u64 now_tick = proc_tick_total();
     if (now_tick - last_sec_tick >= 100) {
         last_sec_tick = now_tick;
-        g_dirty = 1;
+        /* 10-31k: 安全模式不画任务栏, 时钟脏无意义 —— 原来每秒强刷一次全屏
+         * = 登录界面光标被 flip 抹掉重画, 每秒闪一下 (用户实报"偶尔闪烁") */
+        if (!g_secure_mode) g_dirty = 1;
     }
+    /* 10-31k 动画驱动: 锁屏态 (安全+无窗口) 持续重绘 —— 上滑提示呼吸脉冲 */
+    if (g_secure_mode && wm_secure_owner_windowless()) g_dirty = 1;
+    /* 10-31k: 系统菜单滑入动画期间 (~70ms) 持续重绘 */
+    if (g_sysm_win >= 0 && proc_tick_total() - g_sysm_open_tick < 7) g_dirty = 1;
+    /* 10-31k: 开始菜单上滑动画期间 (~90ms) 持续重绘 */
+    if (g_start_open && proc_tick_total() - g_start_open_tick < 9) g_dirty = 1;
     wm_handle_mouse(mx, my, btn, prev_btn);
     prev_btn = btn;
     if (g_active && g_active->dragging) g_dirty = 1;   /* 拖动中窗口在动 */
@@ -1770,6 +1807,7 @@ long wm_sys_poll(long pid) {
                  * (用户实报: 鼠标拖尾回来了)。安全模式每帧都整屏渲染 + flip,
                  * 旧箭头本就被整帧覆盖, 无需这一步。 */
                 g_dirty = 0;
+                g_kb_dirty_win = -1;   /* 10-31k: 全屏路径也清键盘脏标志 (安全模式从不清除 → 每轮全屏渲染风暴 = 光标闪烁+掉帧根因) */
                 fb_set_target(fb_offscreen());
                 if (g_secure_mode) {
                     /* 8.23d 安全模式: 仅属主窗口; 任务栏/浮层/其他窗口全不画
@@ -1782,9 +1820,20 @@ long wm_sys_poll(long pid) {
                         wp_draw_clock();
                         font_draw_text_shadow(fb_width() / 2 - 60, fb_height() / 2 - 90,
                                               "NDNUTO", 0xF2F6FA, 0x000000, 32);
-                        font_draw_text_shadow(fb_width() / 2 - 150, fb_height() / 2 + 120,
-                                              "▲ 按住鼠标向上滑 · 或按任意键 ▲",
-                                              0xB8CCE8, 0x000000, 16);
+                        /* 10-31k 动画: 上滑提示呼吸脉冲 —— 亮度随 tick 三角波起伏
+                         * (2s 周期: 2s 内 0→峰→0, 峰值略过曝, 提示醒目不刺眼) */
+                        {
+                            u64 t = proc_tick_total() % 200;
+                            int ph = (int)(t < 100 ? t : 200 - t);   /* 0..100 三角波 */
+                            int f = 120 + ph * 96 / 100;             /* 1.20..2.16 倍 */
+                            int r = 0xB8 * f / 100; if (r > 255) r = 255;
+                            int g = 0xCC * f / 100; if (g > 255) g = 255;
+                            int b = 0xE8 * f / 100; if (b > 255) b = 255;
+                            u32 col = ((u32)r << 16) | ((u32)g << 8) | (u32)b;
+                            font_draw_text_shadow(fb_width() / 2 - 150, fb_height() / 2 + 120,
+                                                  "▲ 按住鼠标向上滑 · 或按任意键 ▲",
+                                                  col, 0x000000, 16);
+                        }
                     } else {
                         fb_clear(0x181828);   /* 登录/UAC 暗蓝黑底 */
                     }
