@@ -106,6 +106,79 @@ void fb_flip(void) {
     fb_present_box(1);                      /* 8.20: virtio 接管时全屏 TRANSFER+FLUSH */
 }
 
+/* ---- 12-12 X11 DAMAGE 式脏矩形 ---- */
+#define FB_DMG_MAX 24
+static int g_dmg_n = 0;
+static int g_dmg_full = 0;
+static int g_dmg[FB_DMG_MAX][4];
+
+void fb_damage_all(void) { g_dmg_full = 1; }
+
+void fb_damage_add(int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > g_fb_w) w = g_fb_w - x;
+    if (y + h > g_fb_h) h = g_fb_h - y;
+    if (w <= 0 || h <= 0) return;
+    if (g_dmg_full) return;
+    if (x == 0 && y == 0 && w >= g_fb_w && h >= g_fb_h) {
+        g_dmg_full = 1; g_dmg_n = 0; return;
+    }
+    /* 相交/紧邻 (±16px) 合并 —— 减碎片, 防表爆 */
+    for (int i = 0; i < g_dmg_n; i++) {
+        int *d = g_dmg[i];
+        if (x < d[0] + d[2] + 16 && x + w + 16 > d[0] &&
+            y < d[1] + d[3] + 16 && y + h + 16 > d[1]) {
+            int nx0 = x < d[0] ? x : d[0];
+            int ny0 = y < d[1] ? y : d[1];
+            int nx1 = x + w > d[0] + d[2] ? x + w : d[0] + d[2];
+            int ny1 = y + h > d[1] + d[3] ? y + h : d[1] + d[3];
+            d[0] = nx0; d[1] = ny0; d[2] = nx1 - nx0; d[3] = ny1 - ny0;
+            return;
+        }
+    }
+    if (g_dmg_n >= FB_DMG_MAX) { g_dmg_full = 1; g_dmg_n = 0; return; }
+    g_dmg[g_dmg_n][0] = x; g_dmg[g_dmg_n][1] = y;
+    g_dmg[g_dmg_n][2] = w; g_dmg[g_dmg_n][3] = h;
+    g_dmg_n++;
+}
+
+int fb_damage_active(void) { return g_dmg_full || g_dmg_n > 0; }
+
+int fb_damage_hits(int x, int y, int w, int h) {
+    if (!fb_damage_active()) return 0;
+    if (g_dmg_full) return 1;
+    for (int i = 0; i < g_dmg_n; i++) {
+        int *d = g_dmg[i];
+        if (x < d[0] + d[2] && x + w > d[0] && y < d[1] + d[3] && y + h > d[1])
+            return 1;
+    }
+    return 0;
+}
+
+/* 唯一提交者: 逐脏矩形 offscreen→真屏 (can_flip 时两者 pitch 相同) */
+void fb_damage_blit(void) {
+    if (!g_dmg_full && g_dmg_n == 0) return;
+    if (!g_fb || !g_can_flip) { g_dmg_full = 0; g_dmg_n = 0; return; }
+    if (g_dmg_full) {
+        g_dmg_full = 0; g_dmg_n = 0;
+        fb_flip();                     /* 满屏退化: 经验证的整拷路径 */
+        return;
+    }
+    for (int i = 0; i < g_dmg_n; i++) {
+        int x = g_dmg[i][0], y = g_dmg[i][1];
+        int w = g_dmg[i][2], h = g_dmg[i][3];
+        for (int r = 0; r < h; r++) {
+            u32 *dst = g_fb + (y + r) * g_fb_pitch_px + x;
+            u32 *src = g_offscreen + (y + r) * g_fb_w + x;
+            for (int c = 0; c < w; c++) dst[c] = src[c];
+        }
+        if (g_present) g_present(x, y, w, h);   /* virtio: 逐段 TRANSFER 上屏 */
+    }
+    g_dmg_n = 0;
+}
+
 /* 当前绘制目标和行步进 (offscreen pitch=w, fb pitch=g_fb_pitch_px; can_flip 时两者相等) */
 #define FB_ROW(y) ((g_target ? g_target : g_fb) + (y) * g_fb_pitch_px)
 

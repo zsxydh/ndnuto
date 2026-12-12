@@ -1747,6 +1747,86 @@ static int wallpaper_covers_screen(void) {
     return 0;
 }
 
+/* ============================================================
+ * 12-12 X11 三件套: Save-Under 软件光标层 + 锁屏动画条带
+ * (DAMAGE 脏矩形在 fb.c; 旧"整屏渲染+fb_flip+光标直写"模型弃用)
+ * ============================================================ */
+static u32 g_cur_bg2[32 * 32];           /* 光标 Save-Under 缓存 (miDC 式) */
+static int g_cur_px = -1, g_cur_py = -1; /* 已画光标位置 (-1=隐藏/未画) */
+
+static void cursor_layer_hide(void) {
+    if (g_cur_px < 0) return;
+    fb_set_target(0);                    /* 光标层恒直写真屏; 离屏里永远没有光标 */
+    fb_restore_rect(g_cur_px, g_cur_py, 32, 32, g_cur_bg2);
+    fb_present();                        /* virtio: 直写上屏 (GOP no-op) */
+    g_cur_px = -1; g_cur_py = -1;
+}
+
+static void cursor_layer_show(int mx, int my) {
+    cursor_layer_hide();                 /* 纯移动: 先恢复旧位 (Save-Under) */
+    fb_set_target(0);
+    fb_save_rect(mx, my, 32, 32, g_cur_bg2);
+    /* 10-17 拖影修复延续: 箭头描边含 -1 offs, 绘制 +2 进 save 安全区 */
+    if (wm_mouse_on_grip()) fb_draw_cursor_nwse(mx + 2, my + 2, 0xFFFFFF);
+    else                    fb_draw_cursor_arrow(mx + 2, my + 2, 0xFFFFFF);
+    fb_present();
+    g_cur_px = mx; g_cur_py = my;
+}
+
+/* ---- 锁屏动画条带: 时钟带 + 呼吸提示带 (干净壁纸底图一次性保存) ---- */
+#define LCLK_W  420
+#define LCLK_H  116
+#define LCLK_Y  172                        /* 时钟 y=h/2-200=184, 上探阴影余量 */
+#define LCLK_X() (fb_width() / 2 - LCLK_W / 2)
+#define LHINT_W 340
+#define LHINT_H 30
+#define LHINT_Y (fb_height() / 2 + 112)    /* 提示 y=h/2+120, 上探余量 */
+#define LHINT_X() (fb_width() / 2 - LHINT_W / 2)
+static u32 g_lclk_bg[LCLK_W * LCLK_H];     /* ~190KB 静态 (条带底图) */
+static u32 g_lhint_bg[LHINT_W * LHINT_H];  /* ~41KB */
+static int g_lock_strp_ok = 0;
+
+static void lock_hint_draw(void) {
+    u64 t = proc_tick_total() % 200;               /* 2s 呼吸三角波 */
+    int ph = (int)(t < 100 ? t : 200 - t);
+    int f = 120 + ph * 96 / 100;
+    int r = 0xB8 * f / 100; if (r > 255) r = 255;
+    int g = 0xCC * f / 100; if (g > 255) g = 255;
+    int b = 0xE8 * f / 100; if (b > 255) b = 255;
+    font_draw_text_shadow(fb_width() / 2 - 150, fb_height() / 2 + 120,
+                          "▲ 按住鼠标向上滑 · 或按任意键 ▲",
+                          ((u32)r << 16) | ((u32)g << 8) | (u32)b,
+                          0x000000, 16);
+}
+
+/* 锁屏整帧 (进入/全脏): 壁纸 + 条带底图保存 + 全部元素 */
+static void lock_full_render(void) {
+    fb_set_target(fb_offscreen());
+    wp_blit();
+    fb_save_rect(LCLK_X(), LCLK_Y, LCLK_W, LCLK_H, g_lclk_bg);   /* 干净壁纸条 */
+    fb_save_rect(LHINT_X(), LHINT_Y, LHINT_W, LHINT_H, g_lhint_bg);
+    g_lock_strp_ok = 1;
+    wp_draw_clock();
+    lock_hint_draw();
+    font_draw_text_shadow(fb_width() / 2 - 60, fb_height() / 2 - 90,
+                          "NDNUTO", 0xF2F6FA, 0x000000, 32);
+    fb_set_target(0);
+    fb_damage_all();
+}
+
+/* 锁屏动画步 (25Hz): 只在两条带内 恢复底→重画→脏条带 (不碰整屏) */
+static void lock_anim_step(void) {
+    if (!g_lock_strp_ok) { lock_full_render(); return; }
+    fb_set_target(fb_offscreen());
+    fb_restore_rect(LCLK_X(), LCLK_Y, LCLK_W, LCLK_H, g_lclk_bg);
+    fb_restore_rect(LHINT_X(), LHINT_Y, LHINT_W, LHINT_H, g_lhint_bg);
+    wp_draw_clock();
+    lock_hint_draw();
+    fb_set_target(0);
+    fb_damage_add(LCLK_X(), LCLK_Y, LCLK_W, LCLK_H);
+    fb_damage_add(LHINT_X(), LHINT_Y, LHINT_W, LHINT_H);
+}
+
 long wm_sys_poll(long pid) {
     /* 1. 泵输入 (IRQ 模式下为 no-op, 事件已由中断入队) */
     ps2_poll();
@@ -1775,8 +1855,14 @@ long wm_sys_poll(long pid) {
          * = 登录界面光标被 flip 抹掉重画, 每秒闪一下 (用户实报"偶尔闪烁") */
         if (!g_secure_mode) g_dirty = 1;
     }
-    /* 10-31k 动画驱动: 锁屏态 (安全+无窗口) 持续重绘 —— 上滑提示呼吸脉冲 */
-    if (g_secure_mode && wm_secure_owner_windowless()) g_dirty = 1;
+    /* 12-12 动画驱动 (条带制): 锁屏呼吸/时钟只重绘条带, 不再整屏脏风暴 */
+    static u64 last_lock_anim = 0;
+    int lock_anim_due = 0;
+    if (g_secure_mode && wm_secure_owner_windowless() &&
+        now_tick - last_lock_anim >= 4) {          /* 25Hz */
+        last_lock_anim = now_tick;
+        lock_anim_due = 1;
+    }
     /* 10-31k: 系统菜单滑入动画期间 (~70ms) 持续重绘 */
     if (g_sysm_win >= 0 && proc_tick_total() - g_sysm_open_tick < 7) g_dirty = 1;
     /* 10-31k: 开始菜单上滑动画期间 (~90ms) 持续重绘 */
@@ -1786,62 +1872,35 @@ long wm_sys_poll(long pid) {
     if (g_active && g_active->dragging) g_dirty = 1;   /* 拖动中窗口在动 */
     if (!g_secure_mode) startmenu_hover_check();  /* 9a: 悬停自动开 (安全模式下禁) */
 
-    if (moved || g_dirty || g_kb_dirty_win >= 0) {
-        /* 10-31j: 键盘输入只重绘有输入框的窗口 (不全屏 wm_render);
-         * 鼠标/时钟/其他仍走全屏路径 */
+    if (moved || g_dirty || g_kb_dirty_win >= 0 || lock_anim_due) {
+        /* ============================================================
+         * 12-12 X11 三件套合成器 (DAMAGE + Composite + Save-Under):
+         * 场景一律画离屏并标脏矩形; fb_damage_blit 是唯一提交者, 只拷脏区;
+         * 光标为独立 Save-Under 层, 仅当脏区与光标求交才隐→拷→回 —— 平时
+         * 光标像素从不被整屏 flip 抹掉 = 永不闪烁; 无变化则零拷贝零重绘。
+         * (旧"整屏渲染+fb_flip+每轮安全模式全渲染" = 闪烁/掉帧双根因, 弃) */
         int hw_cur = virtio_gpu_hw_cursor_active();
         if (fb_can_flip()) {
-            if (g_kb_dirty_win >= 0 && !g_dirty && !g_secure_mode) {
-                /* 只重绘该窗口 (offscreen 已有上一帧内容, 仅覆盖该窗口区域);
-                 * g_dirty/g_secure_mode 置位时走全屏路径 (鼠标也动了/锁屏) */
-                int kbw = g_kb_dirty_win;
-                g_kb_dirty_win = -1;
-                fb_set_target(fb_offscreen());
-                draw_window(&g_windows[kbw]);
-                fb_set_target(fb_screen());
-                fb_flip();
-            } else if (g_dirty || g_secure_mode) {
-                /* 8.23m: 安全模式下纯移动也整帧重画 (开销可忽略, 锁屏场景)。
-                 * 10-16: 删掉原"先画一块 0x101010 纯黑擦旧箭头" —— 那是给纯黑
-                 * 锁屏准备的; 换成照片壁纸后它会在壁纸上留下黑色方块拖尾
-                 * (用户实报: 鼠标拖尾回来了)。安全模式每帧都整屏渲染 + flip,
-                 * 旧箭头本就被整帧覆盖, 无需这一步。 */
+            /* 1. 场景 -> 离屏 (只标脏, 不再 fb_flip 整屏拷) */
+            if (g_dirty) {
                 g_dirty = 0;
-                g_kb_dirty_win = -1;   /* 10-31k: 全屏路径也清键盘脏标志 (安全模式从不清除 → 每轮全屏渲染风暴 = 光标闪烁+掉帧根因) */
+                g_kb_dirty_win = -1;
                 fb_set_target(fb_offscreen());
                 if (g_secure_mode) {
                     /* 8.23d 安全模式: 仅属主窗口; 任务栏/浮层/其他窗口全不画
-                     * 10-17 两态分流 (用户: "登录界面跑到壁纸上面去了"):
-                     *   - 锁屏态 (属主无窗口): JPEG 壁纸 + 时钟 + 上滑提示
-                     *   - 有窗口态 (登录/UAC): 暗黑纯底 + 居中属主窗口,
-                     *     不再画壁纸 (登录窗口"浮在壁纸上"观感即源于此) */
+                     * 10-17 两态分流: 锁屏态=壁纸+时钟+提示 / 有窗口态=暗底 */
                     if (wm_secure_owner_windowless()) {
-                        wp_blit();
-                        wp_draw_clock();
-                        font_draw_text_shadow(fb_width() / 2 - 60, fb_height() / 2 - 90,
-                                              "NDNUTO", 0xF2F6FA, 0x000000, 32);
-                        /* 10-31k 动画: 上滑提示呼吸脉冲 —— 亮度随 tick 三角波起伏
-                         * (2s 周期: 2s 内 0→峰→0, 峰值略过曝, 提示醒目不刺眼) */
-                        {
-                            u64 t = proc_tick_total() % 200;
-                            int ph = (int)(t < 100 ? t : 200 - t);   /* 0..100 三角波 */
-                            int f = 120 + ph * 96 / 100;             /* 1.20..2.16 倍 */
-                            int r = 0xB8 * f / 100; if (r > 255) r = 255;
-                            int g = 0xCC * f / 100; if (g > 255) g = 255;
-                            int b = 0xE8 * f / 100; if (b > 255) b = 255;
-                            u32 col = ((u32)r << 16) | ((u32)g << 8) | (u32)b;
-                            font_draw_text_shadow(fb_width() / 2 - 150, fb_height() / 2 + 120,
-                                                  "▲ 按住鼠标向上滑 · 或按任意键 ▲",
-                                                  col, 0x000000, 16);
-                        }
+                        lock_full_render();          /* 内部自管 target + damage */
                     } else {
-                        fb_clear(0x181828);   /* 登录/UAC 暗蓝黑底 */
-                    }
-                    for (int i = 0; i < g_win_count; i++) {
-                        wm_window_t *w = &g_windows[i];
-                        if (!w->visible || w->dead || w->minimized) continue;
-                        if (w->owner_pid != g_secure_pid) continue;
-                        draw_window(w);
+                        fb_clear(0x181828);          /* 登录/UAC 暗蓝黑底 */
+                        for (int i = 0; i < g_win_count; i++) {
+                            wm_window_t *w = &g_windows[i];
+                            if (!w->visible || w->dead || w->minimized) continue;
+                            if (w->owner_pid != g_secure_pid) continue;
+                            draw_window(w);
+                        }
+                        fb_set_target(0);
+                        fb_damage_all();
                     }
                 } else {
                 if (!wallpaper_covers_screen())   /* 8.12: 壁纸铺满时免清屏 */
@@ -1851,23 +1910,33 @@ long wm_sys_poll(long pid) {
                 wm_draw_taskbar();    /* 底部任务栏 (永远置顶) */
                 wm_draw_sysmenu();    /* 8.11: 内核系统菜单 (最顶层浮窗) */
                 wm_draw_startmenu();   /* 8.15: 开始菜单 (sysmenu 之上) */
-                }
-                fb_flip();            /* 整屏拷回真实屏, 旧箭头一并覆盖 */
                 fb_set_target(0);
-            } else if (!hw_cur && cmx >= 0 && !g_secure_mode) {
-                fb_restore_rect(cmx, cmy, 32, 32, cursor_bg);  /* 擦旧箭头(局部; secure 走整帧) */
+                fb_damage_all();
+                }
+            } else if (lock_anim_due) {
+                lock_anim_step();                 /* 条带: 时钟 + 呼吸提示 */
+            } else if (g_kb_dirty_win >= 0) {
+                /* 键盘输入: 只重绘该窗口 (安全模式同样适用 —— 登录输密码
+                 * 场景; 旧实现整屏 flip = 打字时闪烁的根源之一) */
+                int kbw = g_kb_dirty_win;
+                g_kb_dirty_win = -1;
+                wm_window_t *kw = &g_windows[kbw];
+                fb_set_target(fb_offscreen());
+                draw_window(kw);
+                fb_set_target(0);
+                fb_damage_add(kw->x, kw->y, kw->w, kw->h);
+            }
+            /* 2. 唯一提交: 光标命中脏区才隐藏, 拷完立即画回 (miDC 求交) */
+            if (fb_damage_active()) {
+                if (!hw_cur && g_cur_px >= 0 &&
+                    fb_damage_hits(g_cur_px, g_cur_py, 32, 32))
+                    cursor_layer_hide();
+                fb_damage_blit();
             }
             if (hw_cur) {
                 virtio_gpu_cursor_update(mx, my, wm_mouse_on_grip());
-            } else {
-                fb_save_rect(mx, my, 32, 32, cursor_bg);
-                /* 10-17 拖影修复: 箭头黑描边 offs 含 -1 (会画到 mx-1,
-                 * 超出 save 的 32×32 左缘 1px = 擦不掉的左缘残影列)。
-                 * 绘制整体 +2 平移进安全区, 锚点视觉差 2px 无感。 */
-                if (wm_mouse_on_grip())
-                    fb_draw_cursor_nwse(mx + 2, my + 2, 0xFFFFFF);
-                else
-                    fb_draw_cursor_arrow(mx + 2, my + 2, 0xFFFFFF);
+            } else if (g_cur_px != mx || g_cur_py != my) {
+                cursor_layer_show(mx, my);
             }
         } else {
             /* 非双缓冲回退: 原路径 (直写 fb) */

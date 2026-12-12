@@ -93,4 +93,15 @@ void fb_switch_to_virtio(u32 *win, int w, int h);
 void fb_set_present_hook(void (*fn)(int x, int y, int w, int h));
 void fb_present(void);   /* 把直写累积的脏盒上屏 (无接管/空盒时 no-op) */
 
+/* ---- 12-12 X11 DAMAGE 式脏矩形 (离屏→真屏只拷变化区) ----
+ * 场景一律画离屏 (Composite); 本表记录"离屏哪些区变了"。
+ * fb_damage_blit() 是唯一提交者: 逐矩形拷 offscreen→真屏 (+virtio 逐段上屏)。
+ * 取代 fb_flip 整屏 3MB 拷贝 —— 光标闪烁/掉帧的根治点。
+ * 单核内核 + 只在 syscall 上下文调用: 无需锁。 */
+void fb_damage_add(int x, int y, int w, int h);  /* 自动裁剪; 相交/相邻矩形合并; 超额升级满屏 */
+void fb_damage_all(void);                        /* 满屏脏 (整帧重绘后) */
+int  fb_damage_active(void);                     /* 1=有未提交脏区 */
+int  fb_damage_hits(int x, int y, int w, int h); /* 1=脏区与该矩形相交 (光标求交用) */
+void fb_damage_blit(void);                       /* 消费脏区: 只拷脏矩形上屏; 完清空 */
+
 #endif
