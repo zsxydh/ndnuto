@@ -66,6 +66,26 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: github.ref_type == 'branch' && github.ref_name == 'main'
+        with:
+          tag_name: 0.2
+          name: NDNUTO v0.2
+          files: |
+            grnd2.iso
+            kernel/kernel.elf
+          body: |
+            NDNUTO v0.2 构建产物
+
+            - 输入框提速 (键盘只重绘该窗口不全屏)
+            - 锁屏手势/按键/光标归中
+            - qithon 解释器提速 (双哈希)
+            - GitHub Actions CI 构建链
+
+          draft: false
+          prerelease: false
+
   notify:
     needs: build
     runs-on: ubuntu-latest
