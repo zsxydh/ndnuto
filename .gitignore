@@ -53,3 +53,17 @@ pagefile.sys
 nul
 
 .temp/
+
+# 12-12: CI 构建产物显式忽略 (iso 仓库根落位 + 分离产物 + ISO 组装目录)
+grnd2.iso
+/bootloader/BOOTX64.EFI
+/bootloader/BOOTX64_fixed.efi
+/bootloader/*.o
+/kernel/kernel.elf
+/kernel/kernel_fixed.elf
+/kernel/**/*.o
+/apps/*.elf
+/apps/*.bin
+/iso_contents/
+/efi.img
+/anim.tar

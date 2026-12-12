@@ -1,8 +1,9 @@
 @echo off
-REM dl.ps1 - gh-proxy.com 多线程下载 NDNUTO release ISO
+REM dl.bat - gh-proxy.com 多线程下载 NDNUTO release ISO 到仓库根
 REM 用法: .\dl.bat [版本号]
-REM   版本号 = version.txt 中的版本 (不带 v 前缀), 如 0.1
-REM   不传版本号则取最新 release tag
+REM   版本号 = version.txt 中的版本 (不带 v 前缀), 如 0.3
+REM   不传版本号则取 version.txt 当前版本
+REM 下载目标: 仓库根 grnd2.iso (用户指定落位; .gitignore 已忽略)
 REM
 REM gh-proxy.com 直链格式: https://gh-proxy.com/https://github.com/zsxydh/ndnuto/releases/download/tag/filename
 REM aria2c 多线程 (-x16 -s16) 远比 PowerShell Invoke-WebRequest 快
@@ -10,7 +11,7 @@ REM aria2c 多线程 (-x16 -s16) 远比 PowerShell Invoke-WebRequest 快
 setlocal
 set "REPO=zsxydh/ndnuto"
 set "ARIA2=D:\tools\aria2-1.37.0-win-64bit-build1\aria2-1.37.0-win-64bit-build1\aria2c.exe"
-set "DESKTOP=D:\Users\zhangky\Desktop"
+set "DESKTOP=%~dp0"
 set "TAG=%~1"
 
 if "%TAG%"=="" (
