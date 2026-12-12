@@ -109,7 +109,7 @@ echo "  using CC=$CC  LD=$LD"
 
 CFLAGS="-ffreestanding -fno-pie -fno-stack-protector -fno-builtin \
 -nostdlib -O2 -fno-strict-aliasing -Wall -fno-asynchronous-unwind-tables -mcmodel=large \
--mno-red-zone -fno-pic -mgeneral-regs-only -I ../include"
+-mno-red-zone -fno-pic -I ../include"
 
 OBJS=""
 compile() {
@@ -126,7 +126,7 @@ compile() {
   # jpeg.c / wallpaper.c 在 -O2 下会被 gcc 自动向量化出 pxor/movaps/movups/paddb,
   # 故这两个文件单独禁向量寄存器 (实测加后 SSE 数 11->0 / 4->0, 产物字节一致)。
   if [[ "$src" == "fb/jpeg.c" || "$src" == "fb/wallpaper.c" ]]; then
-    extra=""
+    extra="-mgeneral-regs-only"
   fi
   if [[ "$src" == *.S ]] || [[ "$src" == *.s ]]; then
     echo "-- nasm $src -> $obj"
