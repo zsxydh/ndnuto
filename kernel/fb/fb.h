@@ -71,6 +71,8 @@ void fb_restore_rect(int x, int y, int w, int h, const u32 *buf);
 
 int  fb_width(void);
 int  fb_height(void);
+u64  fb_phys(void);   /* 帧缓冲物理地址 (proc.c 用户映射用) */
+u64  fb_span(void);   /* 帧缓冲大小字节数 */
 
 /* ---- 阶段 7: 双缓冲 (消除拖动闪烁) ----
  * fb_set_target(buf): 设绘制目标 (0=直写帧缓冲, 非0=离屏缓冲)
