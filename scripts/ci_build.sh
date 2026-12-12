@@ -125,7 +125,7 @@ compile() {
   # 10-16: 内核全程不保存/恢复 FPU (x87/SSE) 上下文 —— 踩坏用户态 xmm 的隐患。
   # jpeg.c / wallpaper.c 在 -O2 下会被 gcc 自动向量化出 pxor/movaps/movups/paddb,
   # 故这两个文件单独禁向量寄存器 (实测加后 SSE 数 11->0 / 4->0, 产物字节一致)。
-  if [[ "$src" == "fb/jpeg.c" || "$src" == "fb/wallpaper.c" ]]; then
+  if [[ "$src" == "fb/jpeg.c" || "$src" == "fb/wallpaper.c" || "$src" == "main.c" ]]; then
     extra="-mgeneral-regs-only"
   fi
   if [[ "$src" == *.S ]] || [[ "$src" == *.s ]]; then
