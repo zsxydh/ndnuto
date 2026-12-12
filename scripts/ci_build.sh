@@ -24,15 +24,15 @@ RELEASE=0
 if [ "$1" = "--release" ]; then RELEASE=1; fi
 
 echo "================================"
-echo " STEP 0: 清理旧构建残留 (保留 .o 供增量编译)"
+echo " STEP 0: 清理旧构建残留"
 echo "================================"
 rm -rf iso_contents
 mkdir -p iso_contents/EFI/BOOT iso_contents/boot
 rm -f efi.img grnd.iso grnd2.iso
-# 增量编译: 不删 .o (gcc 自动跳过源文件未变的编译)
+find bootloader kernel -name '*.o' -delete 2>/dev/null || true
 rm -f bootloader/BOOTX64.EFI bootloader/BOOTX64_fixed.efi
 rm -f kernel/kernel.elf kernel/kernel_fixed.elf
-echo "  清理完成 (.o 保留供增量)"
+echo "  清理完成"
 
 echo "================================"
 echo " STEP 1: Build GRND Bootloader (PE, mingw)"
@@ -115,12 +115,6 @@ compile() {
   local src="$1"
   local obj="${src%.*}.o"
   local extra=""
-  # 增量编译: .o 比源文件新就跳过 (CI 缓存恢复后只编改过的文件)
-  if [ -f "$obj" ] && [ "$obj" -nt "$src" ]; then
-    echo "-- SKIP $obj (up to date)"
-    OBJS="$OBJS $obj"
-    return
-  fi
   # 10-16: 内核全程不保存/恢复 FPU (x87/SSE) 上下文 —— 踩坏用户态 xmm 的隐患。
   # jpeg.c / wallpaper.c 在 -O2 下会被 gcc 自动向量化出 pxor/movaps/movups/paddb,
   # 故这两个文件单独禁向量寄存器 (实测加后 SSE 数 11->0 / 4->0, 产物字节一致)。
