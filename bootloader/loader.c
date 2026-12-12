@@ -15,7 +15,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-﻿/* ============================================================
+/* ============================================================
  * GRND Bootloader: ELF64 Loader
  * 通过 UEFI SimpleFileSystemProtocol 读 /boot/kernel.elf
  * 解析 ELF64, 把 PT_LOAD 段拷贝到目标物理地址

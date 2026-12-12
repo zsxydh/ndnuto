@@ -10,7 +10,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-﻿#!qithon
+#!qithon
 # NDNUTO qithon 文件查看器 (阶段 8)
 # 列目录 -> 点击 .txt 预览文本 (UTF-8) / .jky 显示源码 / .qbc 提示已混淆
 # 与文件管理器互补: 专注查看文件内容

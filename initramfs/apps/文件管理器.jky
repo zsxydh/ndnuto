@@ -10,7 +10,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-﻿#!qithon
+#!qithon
 # NDNUTO qithon 文件管理器 (阶段 6)
 # 全中文 GUI: 窗口/标签/按钮 + 目录浏览 + 双击打开 + 退出回桌面
 # 语法约定: 短语关键字与中文运算符两侧留空格 (见 QITHON-LANG.md 第 2 节)

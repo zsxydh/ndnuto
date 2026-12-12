@@ -10,7 +10,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-﻿#!qithon
+#!qithon
 # NDNUTO 登录界面 (阶段 9a-2): 开机首进程
 # 选用户 -> 输口令 -> 登录(name,pass) -> 设为用户(name) -> exec 桌面 (uid 延续)
 # 用户列表动态 (取用户数/取用户名); 失败可重试; 口令空用户直接点登录

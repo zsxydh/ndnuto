@@ -140,12 +140,15 @@ def main():
                     continue
 
             try:
-                with open(full, 'r', encoding='utf-8') as f:
+                with open(full, 'r', encoding='utf-8-sig') as f:
                     content = f.read()
             except:
                 try:
                     with open(full, 'r', encoding='latin-1') as f:
                         content = f.read()
+                        # strip BOM if present
+                        if content and ord(content[0]) == 0xFEFF:
+                            content = content[1:]
                 except:
                     stats['skip'] += 1
                     continue

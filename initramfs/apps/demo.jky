@@ -10,7 +10,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-﻿#!qithon
+#!qithon
 # NDNUTO qithon 虚拟机 阶段 5 验收演示
 # 全中文关键字: 让/把/定义/如果/当/对于/返回/丢出 + 内建函数
 # 语法约定: 中文运算符两侧留空格 (标识符内部不拆分, 见 qithon.c 词法说明)
