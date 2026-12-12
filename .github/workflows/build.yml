@@ -33,3 +33,35 @@ jobs:
             kernel/kernel.elf
           retention-days: 14
           if-no-files-found: warn
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    if: github.ref_type == 'branch' && github.ref_name == 'main' && needs.build.result == 'success'
+    permissions:
+      contents: write   # 建 tag/Release 需要 (旧 auto-tag 403 的根因)
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read version
+        id: ver
+        run: |
+          VER=$(grep -oP 'v\K[0-9]+\.[0-9]+' initramfs/boot/version.txt | head -1)
+          if [ -z "$VER" ]; then VER="0.0"; fi
+          echo "version=$VER" >> $GITHUB_OUTPUT
+          echo "::notice::version=$VER"
+      - uses: actions/download-artifact@v4
+        with:
+          name: grnd2-iso
+          path: .
+      - name: Create/Update Release (tag = version.txt)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.version }}
+          name: NDNUTO v${{ steps.ver.outputs.version }}
+          files: grnd2.iso
+          body: |
+            NDNUTO v${{ steps.ver.outputs.version }} 自动构建 (push main 触发)
+
+            - github.com/zsxydh/ndnuto
+          draft: false
+          prerelease: false
