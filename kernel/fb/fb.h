@@ -82,6 +82,7 @@ void fb_set_target(u32 *buf);
 void fb_flip(void);
 int  fb_can_flip(void);   /* 1=分辨率支持双缓冲 (pitch==w 且 ≤1024×768) */
 u32  *fb_offscreen(void); /* 离屏缓冲指针 (fb_can_flip()==1 时有效) */
+u32  *fb_screen(void);   /* 屏幕帧缓冲指针 (直写真实屏) */
 
 /* ---- 8.20 第四批: virtio-gpu 显示接管 ----
  * virtio-gpu 探测成功后由驱动调用: g_fb 从 GOP 物理帧缓冲切到驱动映射的

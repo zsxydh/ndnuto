@@ -49,6 +49,7 @@ static int  g_can_flip = 0;
 void fb_set_target(u32 *buf) { g_target = buf; }
 int  fb_can_flip(void) { return g_can_flip; }
 u32  *fb_offscreen(void) { return g_offscreen; }
+u32  *fb_screen(void) { return g_fb; }
 
 /* ---- 8.20 第四批: 呈现钩子 (virtio-gpu 显示接管用) ----
  * GOP 路径 (VMware): 不注册钩子, 直写 fb 即显示, 行为零变化。
