@@ -325,39 +325,60 @@ const char *wm_ctrl_text(int ctrl_id) {
 
 /* 焦点输入框吃键盘: wm_sys_poll 每帧调用。
  * 字符追加/退格删尾 (只吃属主 pid 的); 不吃的 push_back 还给用户态 取按键。
- * 返回 1=文本有更新需重绘。 */
+ * 返回 1=文本有更新需重绘。
+ * 12-12c 死键根因修复: 原"遇不吃键 push_back+break"会把队列永久堵死 ——
+ * Shift抬起等非打印事件塞回队头后, 下轮 poll 又在同一键前停下,
+ * 用户态 取按键 永远收不到队列后部 (心跳实锤: 打字半天"键 1"纹丝不动)。
+ * 改法: 一次弹空队列逐个分类 —— 可打印/退格给输入框, 其余堆到用户
+ * 态队列 (顺序保持), 双方都畅通。 */
 int wm_poll_key_input(long pid) {
+    static ps2_event_t g_kb_hold[32];   /* 非输入框键: 暂存后回填, 保序 */
+    int held = 0;
     int updated = 0;
-    if (g_focus_input < 1) return 0;
-    int wi = (g_focus_input - 1) / WM_MAX_CTRLS;
-    int ci = (g_focus_input - 1) % WM_MAX_CTRLS;
-    if (wi >= WM_MAX_WINDOWS || ci >= WM_MAX_CTRLS) return 0;
-    wm_window_t *win = &g_windows[wi];
-    if (win->dead || !win->visible || win->ctrl_count <= ci) return 0;
-    if (win->owner_pid != pid) return 0;          /* 只吃属主的键 */
-    wm_ctrl_t *c = &win->ctrls[ci];
-    if (c->type != WM_CTRL_INPUT) return 0;
-    ps2_event_t ev;
-    while (ps2_pop_event(&ev)) {
-        int eaten = 0;
-        if (ev.type == PS2_EV_CHAR && ev.ch >= 32 && ev.ch < 127) {
-            int len = (int)kstrlen(c->text);
-            if (len < 120) {
-                char *t = (char *)c->text;      /* 文本指向内核窗口文本池 */
-                t[len] = ev.ch; t[len + 1] = 0;
-                eaten = 1; updated = 1;
-            }
-        } else if (ev.type == PS2_EV_KEY && ev.key == PS2_KEY_BACKSPACE) {
-            int len = (int)kstrlen(c->text);
-            if (len > 0) {
-                char *t = (char *)c->text;
-                t[len - 1] = 0;
-                eaten = 1; updated = 1;
+    int have_focus = 0;
+    wm_ctrl_t *c = 0;
+    wm_window_t *fwin = 0;
+    if (g_focus_input >= 1) {
+        int wi = (g_focus_input - 1) / WM_MAX_CTRLS;
+        int ci = (g_focus_input - 1) % WM_MAX_CTRLS;
+        if (wi < WM_MAX_WINDOWS && ci < WM_MAX_CTRLS) {
+            wm_window_t *win = &g_windows[wi];
+            if (!win->dead && win->visible && win->ctrl_count > ci &&
+                win->owner_pid == pid && win->ctrls[ci].type == WM_CTRL_INPUT) {
+                c = &win->ctrls[ci];
+                fwin = win;
+                have_focus = 1;
             }
         }
-        if (!eaten) { ps2_push_back(&ev); break; }
     }
-    if (updated) g_kb_dirty_win = wi;   /* 10-31j: 只标该窗口脏, 不全屏 */
+    ps2_event_t ev;
+    while (ps2_pop_event(&ev)) {
+        if (have_focus) {
+            int eaten = 0;
+            if (ev.type == PS2_EV_CHAR && ev.ch >= 32 && ev.ch < 127) {
+                int len = (int)kstrlen(c->text);
+                if (len < 120) {
+                    char *t = (char *)c->text;
+                    t[len] = ev.ch; t[len + 1] = 0;
+                    eaten = 1; updated = 1;
+                }
+            } else if (ev.type == PS2_EV_KEY && ev.key == PS2_KEY_BACKSPACE) {
+                int len = (int)kstrlen(c->text);
+                if (len > 0) {
+                    char *t = (char *)c->text;
+                    t[len - 1] = 0;
+                    eaten = 1; updated = 1;
+                }
+            }
+            if (eaten) continue;
+        }
+        /* 不吃的 (无焦点 / 非打印键): 暂存, 弹空后原序回填给用户态 */
+        if (held < 32) g_kb_hold[held++] = ev;
+    }
+    /* 先进后出地 push_back = 逆序插入队头, 批量结果恢复原序 */
+    for (int i = held - 1; i >= 0; i--) ps2_push_back(&g_kb_hold[i]);
+    if (updated) g_kb_dirty_win =
+        (int)(fwin - g_windows);   /* 10-31j: 只标该窗口脏, 不全屏 */
     return updated;
 }
 
@@ -1830,6 +1851,12 @@ static void lock_anim_step(void) {
 long wm_sys_poll(long pid) {
     /* 1. 泵输入 (IRQ 模式下为 no-op, 事件已由中断入队) */
     ps2_poll();
+    /* 12-12c 掉帧观测: 本函数全耗时 (含渲染+blit), 每 100 次调用打一条
+     * (破案后撤; tick 10ms/单位, 差值即耗时档位) */
+    static u64 perf_acc = 0;
+    static int perf_cnt = 0;
+    u64 perf_t0 = proc_tick_total();
+
     /* 阶段 8.8: 焦点输入框先吃键盘 (字符/退格; 剩余键 push_back 给用户态) */
     wm_poll_key_input(pid);
 
@@ -1937,6 +1964,11 @@ long wm_sys_poll(long pid) {
                 virtio_gpu_cursor_update(mx, my, wm_mouse_on_grip());
             } else if (g_cur_px != mx || g_cur_py != my) {
                 cursor_layer_show(mx, my);
+            } else if (g_cur_px < 0) {
+                /* 12-12c: 键盘脏窗 blit 时光标被 hide 后静止不动 —— 原实现
+                 * 只在 moved 时重画 = 打字瞬间光标消失 (光标恰在窗口内)。
+                 * 位置没变但处于隐藏态: 重新画回。 */
+                cursor_layer_show(mx, my);
             }
         } else {
             /* 非双缓冲回退: 原路径 (直写 fb) */
@@ -1982,6 +2014,14 @@ long wm_sys_poll(long pid) {
             }
         }
         cmx = mx; cmy = my;
+    }
+
+    /* 12-12c 掉帧观测: 出口结算 (tick 粒度粗, 用累计; 每 100 次打均值) */
+    perf_acc += proc_tick_total() - perf_t0;
+    if (++perf_cnt >= 100) {
+        printk("[perf] sys_poll x100 耗 %u tick (100ms=10tick)\n",
+               (u32)perf_acc);
+        perf_acc = 0; perf_cnt = 0;
     }
 
     /* 3. 交出事件锁存: 点击控件 >0 / 右键 -2 / 空白点击 -3 / 0=无。
