@@ -1733,6 +1733,7 @@ static char g_rc_binds[8][NAME_MAX];
 static char g_empty_binds[8][NAME_MAX];
 static char g_key_binds[8][NAME_MAX];  /* 阶段 8.7: 按键事件绑定 */
 static long g_last_key = 0;              /* 阶段 8.7: 最近一次按键事件 (取最后按键 读) */
+static long hb_key_seen = 0;             /* 12-12 键盘延迟观测: NWSHOW 弹到的键数 (破案后撤) */
 static long q_last_key(void);
 static void bind_clear_win(long win);
 /* 阶段 8.2: 选中控件 native 桥 (定义见平台层) */
@@ -2938,9 +2939,21 @@ static int exec_stmt(u32 s) {
          * ev > 0 = 控件点击; -2 = 右键; -3 = 空白点击;
          * -1 = 宿主桩模拟窗口关闭 (实机永不返回, 由 退出程序/运行文件 结束进程) */
         (void)win_id_of(N);
-        for (;;) {
-            long ev = q_gui_poll();
-            if (ev == -1) return 0;
+        {
+            /* 12-12 键盘延迟观测: 每 200 轮打心跳 + 键盘累计 (破案后撤)。
+             * q_fmt_i 走 0-99 小整数缓存, 200 的倍数会入池 —— 每秒至多几条,
+             * 可接受 (锁屏诊同款逻辑, GC 自愈)。 */
+            static long hb_rounds = 0;
+            for (;;) {
+                long ev = q_gui_poll();
+                if (ev == -1) return 0;
+                if (++hb_rounds % 200 == 0) {
+                    q_sout("[hb] 轮次 ");
+                    { char *s = q_fmt_i(hb_rounds); q_sout(s); }
+                    q_sout(" 键 ");
+                    { char *s = q_fmt_i(hb_key_seen); q_sout(s); }
+                    q_sout("\n");
+                }
             if (ev == -4) {   /* 阶段 8.5: 主窗口被 ✕ 关闭 -> 退出
                 10-31 观测: 曾发生登录进程进 NWSHOW 首轮即静默退出
                 (pid2/3 秒退循环, 无任何日志) —— 退出前留串口证据 */
@@ -2974,10 +2987,16 @@ static int exec_stmt(u32 s) {
                 if (fire) call_detect_fn(r->fn);
             }
             g_last_clicked_ctrl = 0;   /* 每轮清: 点击是瞬时事件 */
-            /* 阶段 8.7: 每轮弹键盚事件, 非 0 且窗口绑了按键事件则分发 (记事本打字地基) */
-            long k = q_key_poll();
-            if (k != 0) {
+            /* 阶段 8.7: 每轮弹键盚事件, 非 0 且窗口绑了按键事件则分发 (记事本打字地基)
+             * 12-12: 改弹空队列 —— 原来每轮只弹 1 个事件, 循环一轮做完整渲染
+             * 光标层管理+脏区检查, 消费速率<生产速率时队列堆积 = "按键 1 秒
+             * 才响应" (用户实报)。连打连发, 队列实时清空; g_last_key 取最后
+             * 一个 (按键事件函数语义: 最近一次按键, 无批量绑定概念)。 */
+            for (;;) {
+                long k = q_key_poll();
+                if (k == 0) break;
                 g_last_key = k;
+                hb_key_seen++;
                 win_event_dispatch(g_key_binds, "按键事件错误");
             }
         }
