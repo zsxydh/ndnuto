@@ -1,0 +1,42 @@
+name: Auto Tag
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version from version.txt
+        id: ver
+        run: |
+          # initramfs/boot/version.txt 格式: "GRND initramfs v0.1" / "build: phase-1"
+          VER=$(grep -oP 'v\K[0-9]+\.[0-9]+' initramfs/boot/version.txt | head -1)
+          if [ -z "$VER" ]; then
+            echo "::warning::version.txt 中未找到版本号, 跳过 tag"
+            echo "found=false" >> $GITHUB_OUTPUT
+          else
+            echo "version=$VER" >> $GITHUB_OUTPUT
+            echo "found=true" >> $GITHUB_OUTPUT
+            echo "::notice::版本号: $VER"
+          fi
+
+      - name: Create tag if not exists
+        if: steps.ver.outputs.found == 'true'
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          # 不带 v 前缀 (用户约定: Tag 名与配置文件版本号完全一致)
+          TAG_NAME="$VER"
+          # 已存在则跳过
+          if git ls-remote --tags origin "$TAG_NAME" | grep -q "$TAG_NAME"; then
+            echo "::notice::Tag $TAG_NAME 已存在, 跳过"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag "$TAG_NAME" -m "Release $TAG_NAME"
+          git push origin "$TAG_NAME"
+          echo "::notice::已创建 Tag: $TAG_NAME"
