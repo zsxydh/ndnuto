@@ -73,11 +73,15 @@ def main():
         print('[E] 无 grnd2-iso artifact (构建中途挂)'); sys.exit(1)
     print(f"    artifact {iso_art['id']} ({iso_art['size_in_bytes']} B)")
 
-    # 4. 断点续传下载
+    # 4. 断点续传下载 (先删残留 —— 上轮 bug: 旧 zip 残留被续传拼接出混合体)
     print('[3] 下载 (断点续传)...')
     url = f"https://api.github.com/repos/{REPO}/actions/artifacts/{iso_art['id']}/zip"
     tmp = os.path.join(ROOT, '.temp', 'grnd2-iso.zip')
     os.makedirs(os.path.dirname(tmp), exist_ok=True)
+    # 每次全新下载: artifact 是一次性 URL, 不同 run 的 zip 内容不同,
+    # 断点续传只对"本次会话内中断"安全 (12-13 事故: 旧 zip + 新尾部 = 混合 zip)
+    if os.path.exists(tmp):
+        os.remove(tmp)
     expected = iso_art['size_in_bytes']
     for i in range(20):
         cur = os.path.getsize(tmp) if os.path.exists(tmp) else 0
