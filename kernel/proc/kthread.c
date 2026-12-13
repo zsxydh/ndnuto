@@ -78,6 +78,15 @@ int kthread_start(const char *name, void (*fn)(void *), void *arg,
  * 返回跑过的线程数 (0=本次无事)。 */
 int kthread_sched(u64 now_tick) {
     int ran = 0;
+    /* 12-MT: 线程恒在内核 CR3 下跑 —— 调度点 (SYS_yield/sleep_ms) 处于
+     * 用户页表上下文, 而线程要碰字体表/离屏缓冲等只映射在内核页表的
+     * 低区物理页 (首跑实锤: 锁屏线程在用户 CR3 下画时钟, #PF@字体表
+     * CR2=106F48E)。统一在此切换, 线程函数无需自理。 */
+    u64 saved_cr3 = 0;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(saved_cr3));
+    u64 kcr3 = proc_kernel_cr3();
+    if (saved_cr3 != kcr3)
+        __asm__ volatile ("mov %0, %%cr3" : : "r"(kcr3) : "memory");
     for (int i = 0; i < g_kth_n; i++) {
         kth_t *t = &g_kth[i];
         if (!t->used || !t->fn) continue;
@@ -87,5 +96,7 @@ int kthread_sched(u64 now_tick) {
             ran++;
         }
     }
+    if (saved_cr3 != kcr3)
+        __asm__ volatile ("mov %0, %%cr3" : : "r"(saved_cr3) : "memory");
     return ran;
 }
