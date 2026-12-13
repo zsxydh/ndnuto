@@ -124,6 +124,7 @@ static int has_err_code(u32 v) {
 
 void isr_handler(isr_frame_t *frame) {
     u32 v = (u32)frame->int_no;
+    u64 cr2_val = 0;                      /* 12-13: crash_screen 也要用 */
     if (v < 32) {
         printk("\n!!! EXCEPTION %u: %s (err=0x%x)\n",
                v, g_exc_names[v], (u32)frame->err_code);
@@ -134,7 +135,6 @@ void isr_handler(isr_frame_t *frame) {
                (void*)frame->rcx, (void*)frame->rdx);
         printk("    RSI=%p RDI=%p RBP=%p\n",
                (void*)frame->rsi, (void*)frame->rdi, (void*)frame->rbp);
-        u64 cr2_val = 0;
         if (v == 14) {
             /* #PF: CR2 = 出错的虚拟地址 */
             __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2_val));
