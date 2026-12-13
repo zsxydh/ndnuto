@@ -242,6 +242,122 @@ wm_ctrl_t *wm_add_image(wm_window_t *win, int x, int y, int w, int h,
     return c;
 }
 
+/* ---- 12-14: 多行文本区 (记事本输入模块) ----
+ * WM_CTRL_TEXTAREA: 左上对齐 + 自动换行 (到 w 边界折行) + 视口滚动
+ * (内容超 h 时 vscroll 联动; 不超则无滚动)。文本池 4KB/控件 × 8 槽。 */
+#define TAREA_SLOTS  8
+#define TAREA_BYTES  4096
+static char g_tarea[TAREA_SLOTS][TAREA_BYTES];
+static int  g_tarea_next;
+
+wm_ctrl_t *wm_add_textarea(wm_window_t *win, int x, int y, int w, int h,
+                           int px) {
+    if (win->ctrl_count >= WM_MAX_CTRLS) return 0;
+    wm_ctrl_t *c = &win->ctrls[win->ctrl_count++];
+    kmemset(c, 0, sizeof(*c));
+    c->type = WM_CTRL_TEXTAREA;
+    c->x = x; c->y = y; c->w = w; c->h = h;
+    c->px = px ? px : DEF_PX;
+    int slot = -1;
+    /* 复用 text 指针==NULL 的死槽 (控件回收时 text 清 0) */
+    for (int i = 0; i < TAREA_SLOTS; i++) {
+        int used = 0;
+        for (int wi = 0; wi < g_win_count && !used; wi++)
+            for (int ci = 0; ci < g_windows[wi].ctrl_count; ci++)
+                if (g_windows[wi].ctrls[ci].type == WM_CTRL_TEXTAREA &&
+                    g_windows[wi].ctrls[ci].text == g_tarea[i])
+                    { used = 1; break; }
+        if (!used) { slot = i; break; }
+    }
+    if (slot < 0) slot = g_tarea_next++ % TAREA_SLOTS;  /* 全占则轮转覆盖 */
+    c->text = g_tarea[slot];
+    c->text[0] = 0;
+    c->scroll = 0;
+    return c;
+}
+
+/* TEXTAREA 追加一个字节 (键盘喂入): \n=换行 \b:BS=退格(含删\n) */
+void wm_textarea_putc(wm_ctrl_t *c, char ch) {
+    if (!c || c->type != WM_CTRL_TEXTAREA || !c->text) return;
+    int len = (int)kstrlen(c->text);
+    if (ch == '\b') {                            /* 退格 */
+        if (len > 0) c->text[len - 1] = 0;
+        return;
+    }
+    if (len >= TAREA_BYTES - 1) return;          /* 满 */
+    c->text[len] = ch; c->text[len + 1] = 0;
+}
+
+/* 自动视口: 光标 (逻辑末行) 可见即可 —— 返回需滚到的首行 */
+static int tarea_tail_scroll(wm_ctrl_t *c) {
+    /* 逻辑行数: 按 w-8 宽度估算字符折行 (CJK 宽度 2, ASCII 1;
+     * font_text_width 精确但每行调用代价大, 估算法足够滚动条联动) */
+    int width_px = c->w - 8;
+    if (width_px < 16) width_px = 16;
+    int line_px = 3;                              /* 平均字符宽 ~字号一半 */
+    if (c->px > 8) line_px = c->px / 2;           /* ASCII 均宽近似 */
+    int per_line = width_px / (line_px > 0 ? line_px : 8);
+    if (per_line < 1) per_line = 1;
+    int lines = 1, col = 0;
+    for (int i = 0; c->text[i]; i++) {
+        if (c->text[i] == '\n') { lines++; col = 0; continue; }
+        if ((signed char)c->text[i] < 0) continue; /* UTF-8 后续字节 */
+        col++;
+        if (col >= per_line) { lines++; col = 0; } /* 折行 */
+    }
+    int vis = (c->h - 8) / font_line_height(c->px);
+    if (vis < 1) vis = 1;
+    c->vmax = lines > vis ? lines - vis : 0;
+    if (c->scroll > c->vmax) c->scroll = c->vmax;
+    return c->scroll;
+}
+
+/* 渲染 TEXTAREA (draw_window 调用): 视口裁剪 + 逐行画 */
+static void draw_textarea(int cx, int cy, wm_ctrl_t *c, int focused) {
+    /* 背景 + 边框 (焦点蓝/非焦点灰) */
+    u32 border = focused ? 0x3060D0 : 0x909090;
+    fb_draw_rect(cx, cy, c->w, c->h, 0xFFFFFF);
+    fb_draw_rect(cx, cy, c->w, 1, border);
+    fb_draw_rect(cx, cy + c->h - 1, c->w, 1, border);
+    fb_draw_rect(cx, cy, 1, c->h, border);
+    fb_draw_rect(cx + c->w - 1, cy, 1, c->h, border);
+    tarea_tail_scroll(c);                          /* 视口跟随光标 */
+    int vis = (c->h - 8) / font_line_height(c->px);
+    if (vis < 1) vis = 1;
+    /* 逐逻辑行渲染 (含自动折行); 只画 scroll..scroll+vis 行 */
+    int line = 0;
+    char *p = c->text;
+    while (*p && line < c->scroll + vis) {
+        /* 收集一行 (到 \n 或折行估算满) */
+        char buf[TAREA_BYTES];
+        int n = 0, col = 0;
+        while (*p && *p != '\n') {
+            if ((signed char)*p < 0) { buf[n++] = *p++; continue; } /* UTF-8 */
+            buf[n++] = *p++;
+            if (++col >= 128) break;              /* 防爆 */
+        }
+        if (*p == '\n') p++;
+        buf[n] = 0;
+        if (line >= c->scroll) {
+            int ry = cy + 4 + (line - c->scroll) * font_line_height(c->px);
+            if (ry + font_line_height(c->px) <= cy + c->h - 2)
+                font_draw_text_sz(cx + 4, ry, buf, 0x111111, 0xFFFFFF, c->px);
+        }
+        line++;
+    }
+    /* 内容超高 -> 右缘画滚动条指示 (宽 12) */
+    if (c->vmax > 0) {
+        int tr_x = cx + c->w - 12;
+        fb_draw_rect(tr_x, cy + 1, 11, c->h - 2, 0xD8DCE4);
+        int vis2 = (c->h - 8) / font_line_height(c->px);
+        int total = c->vmax + vis2;
+        int th = (c->h - 8) * vis2 / (total > 0 ? total : 1);
+        if (th < 12) th = 12;
+        int ty = cy + 4 + (c->h - 8 - th) * c->scroll / c->vmax;
+        fb_draw_rect(tr_x + 1, ty, 9, th, 0x6070A0);
+    }
+}
+
 /* ---- 8.15: 垂直滚动条 ---- */
 wm_ctrl_t *wm_add_vscroll(wm_window_t *win, int y, int h, int vmax) {
     if (win->ctrl_count >= WM_MAX_CTRLS) return 0;
@@ -346,6 +462,22 @@ int wm_feed_key_input(long pid, const void *evp) {
     if (win->dead || !win->visible || win->ctrl_count <= ci) return 0;
     if (win->owner_pid != pid) return 0;
     wm_ctrl_t *c = &win->ctrls[ci];
+    /* 12-14: TEXTAREA (多行) —— 回车=\n, 退格=b'\b'; INPUT 走原单行路径 */
+    if (c->type == WM_CTRL_TEXTAREA) {
+        int eaten = 0;
+        if (ev->type == PS2_EV_CHAR && ev->ch >= 32 && ev->ch < 127) {
+            wm_textarea_putc(c, ev->ch);
+            eaten = 1;
+        } else if (ev->type == PS2_EV_KEY && ev->key == PS2_KEY_BACKSPACE) {
+            wm_textarea_putc(c, '\b');
+            eaten = 1;
+        } else if (ev->type == PS2_EV_KEY && ev->key == PS2_KEY_ENTER) {
+            wm_textarea_putc(c, '\n');
+            eaten = 1;
+        }
+        if (eaten) g_kb_dirty_win = wi;
+        return eaten;
+    }
     if (c->type != WM_CTRL_INPUT) return 0;
     int eaten = 0;
     if (ev->type == PS2_EV_CHAR && ev->ch >= 32 && ev->ch < 127) {
@@ -382,7 +514,9 @@ int wm_poll_key_input(long pid) {
             wm_window_t *win = &g_windows[wi];
             kd_stage = 1;               /* 索引合法 */
             if (!win->dead && win->visible && win->ctrl_count > ci &&
-                win->owner_pid == pid && win->ctrls[ci].type == WM_CTRL_INPUT) {
+                win->owner_pid == pid &&
+                (win->ctrls[ci].type == WM_CTRL_INPUT ||
+                 win->ctrls[ci].type == WM_CTRL_TEXTAREA)) {
                 c = &win->ctrls[ci];
                 fwin = win;
                 have_focus = 1;
@@ -391,7 +525,8 @@ int wm_poll_key_input(long pid) {
                 else if (!win->visible) kd_stage = 20;
                 else if (!(win->ctrl_count > ci)) kd_stage = 30;
                 else if (win->owner_pid != pid) kd_stage = 40;
-                else if (win->ctrls[ci].type != WM_CTRL_INPUT) kd_stage = 50;
+                else if (win->ctrls[ci].type != WM_CTRL_INPUT &&
+                         win->ctrls[ci].type != WM_CTRL_TEXTAREA) kd_stage = 50;
             }
         }
     }
@@ -1175,6 +1310,11 @@ static void draw_window(wm_window_t *win) {
                 if (tw > c->w - 16) tw = c->w - 16;
                 fb_draw_rect(cx + 8 + tw, cy + 4, 2, c->h - 8, 0x111111);
             }
+        } else if (c->type == WM_CTRL_TEXTAREA) {
+            /* 12-14: 多行文本区 (记事本输入模块): 左上对齐+自动换行+视口 */
+            int gid = widx * WM_MAX_CTRLS + i + 1;
+            int focused = (gid == g_focus_input);
+            draw_textarea(cx, cy, c, focused);
         } else if (c->type == WM_CTRL_VSCROLL) {
             /* 8.15: 垂直滚动条 —— 轨道 + 上下箭头块 + 比例滑块 (宽 16) */
             fb_draw_rect(cx, cy, 16, c->h, 0xD8DCE4);
@@ -1523,8 +1663,10 @@ void wm_handle_mouse(int mx, int my, int btn, int prev_btn) {
                         g_icon_drag_sx = mx; g_icon_drag_sy = my;
                         g_icon_drag_cx = c->x; g_icon_drag_cy = c->y;
                     }
-                    /* 阶段 8.8: 点击输入框获焦点 (不算按钮命中) */
-                    if (c->type == WM_CTRL_INPUT && hit_ctrl(c, cxi, cyi)) {
+                    /* 阶段 8.8: 点击输入框获焦点 (不算按钮命中)
+                     * 12-14: TEXTAREA 同样获焦 (记事本大输入区) */
+                    if ((c->type == WM_CTRL_INPUT ||
+                         c->type == WM_CTRL_TEXTAREA) && hit_ctrl(c, cxi, cyi)) {
                         g_focus_input =
                             (int)((win - g_windows) * WM_MAX_CTRLS + j + 1);
                         hit_btn = 1;
@@ -1638,12 +1780,17 @@ int wm_win_index(wm_window_t *w) {
     return (int)(w - g_windows);
 }
 
-/* 阶段 8: 关闭某属主进程的全部窗口 (进程退出收尸, 槽可复用) */
+/* 阶段 8: 关闭某属主进程的全部窗口 (进程退出收尸, 槽可复用)
+ * 12-13h 根因修复: 原判定 `win->dead || !win->visible continue` 把
+ * visible=0 的窗口跳过收尸 —— jui 链创建后未显示/中介/图层的窗口
+ * (visible=0 但占槽) 永不释放 = WM_MAX_WINDOWS 8 槽被僵尸占满,
+ * 第 9 个窗口创建失败 (用户实测: 连开记事本×4/设置/终端后
+ * "窗口已达上限", 收尸日志 0 条 = 跳过实锤)。收尸必须只认 dead。 */
 void wm_close_owner_windows(int pid) {
     int closed = 0;
     for (int i = 0; i < g_win_count; i++) {
         wm_window_t *win = &g_windows[i];
-        if (win->dead || !win->visible) continue;
+        if (win->dead) continue;
         if (win->owner_pid == pid) {
             wm_close_window(win);
             closed = 1;

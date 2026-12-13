@@ -1441,6 +1441,21 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
         wm_mouse_warp((int)a1, (int)a2);
         return 0;
 
+    case SYS_win_textarea: {
+        /* 12-14: 创建多行文本区 (记事本输入模块)
+         * a2 打包: x(12b) | y(12b)<<12 | w(20b)<<24 | h(12b)<<44 */
+        wm_window_t *w = wm_win((int)a1 - 1);
+        if (!w) return 0;
+        int x = (int)(a2 & 0xFFF);
+        int y = (int)((a2 >> 12) & 0xFFF);
+        int tw = (int)((a2 >> 24) & 0xFFFFF);
+        int th = (int)((a2 >> 44) & 0xFFF);
+        wm_ctrl_t *c = wm_add_textarea(w, x, y, tw, th, 0);
+        if (!c) return 0;
+        wm_mark_dirty();
+        return wm_win_index(w) * WM_MAX_CTRLS + w->ctrl_count;
+    }
+
     case SYS_sleep_ms: {
         /* 8.23f: 毫秒睡眠 —— hlt 等 IRQ0, 每 tick 查抢占 (10ms 粒度)。
          * 之前 稍等(ms) 实为纯 yield, 参数被无视 → 所有等待循环全速忙轮询,

@@ -139,6 +139,8 @@
                               * 余动聚合不再顶到屏角; 79=sleep_ms, 80=disk_del 已占) */
 #define SYS_sleep_ms     79 /* 8.23f: sleep_ms(ms) —— hlt 到点+每 tick 查 need_resched;
                               * 根治全速空转烧宿主 CPU (壁纸 107% 卡顿/稍等(ms) 忙轮询) */
+#define SYS_win_textarea 82 /* 12-14: win_textarea(win, x|(y<<12)|(w<<24)|(h<<36)) -> 控件号;
+                              * 多行文本区: 自动换行+视口滚动+回车/退格 (记事本) */
 
 /* 内核 tick 计数 (wm.c 画时钟用) */
 u64 proc_tick_total(void);

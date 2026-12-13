@@ -1770,6 +1770,7 @@ static void jui_swap(unsigned char *b, long len);
 static unsigned int jui_le32(const unsigned char *p);
 static void scope_set_str(const char *name, qval v);
 static long q_gui_input(long win, long xywh);
+static long q_gui_textarea(long win, long xywh);   /* 12-14: 多行文本区 */
 static long q_gui_image(long win, long xywhlen, const void *px);
 static long q_get_ctrl_text(long cid, char *buf, long cap);
 static long q_load_ui_layer(const char *path, long win, const char *layer, u32 line);
@@ -2693,6 +2694,10 @@ static long q_load_ui_layer(const char *path, long win, const char *layer, u32 l
         } else if (q_memcmp(tp, "input", 5) == 0) {
             long cid = q_gui_input(win, x | (y << 12) | (cw << 24) | (ch2 << 36));
             if (cid > 0 && id[0]) { scope_set_str(id, qint(cid)); made++; }
+        } else if (q_memcmp(tp, "textarea", 8) == 0) {
+            /* 12-14: 多行文本区 (记事本): 自动换行+视口+回车/退格 */
+            long cid = q_gui_textarea(win, x | (y << 12) | (cw << 24) | (ch2 << 36));
+            if (cid > 0 && id[0]) { scope_set_str(id, qint(cid)); made++; }
         } else if (q_memcmp(tp, "scroll", 6) == 0) {
             /* 8.15: 滚动条 (h=轨道高度, vmax=最大值; x 自动贴窗口右缘) */
             long cid = q_gui_vscroll(win, y | (ch2 << 12));
@@ -3380,6 +3385,7 @@ static void qbc_fixup_offsets_to_ptrs(void) {
 #define SYS_mouse_warp  81         /* 10-31i: mouse_warp(x,y) 光标归中 (锁屏解锁; 79=sleep_ms, 80=disk_del 已占) */
 #define SYS_sleep_ms     79         /* 8.23f: sleep_ms(ms) hlt 真睡 (根治忙轮询烧 CPU) */
 #define SYS_win_input    45         /* 8.8: 输入框控件 */
+#define SYS_win_textarea 82         /* 12-14: 多行文本区 (记事本) */
 #define SYS_win_image    46         /* 8.8: 图片控件 */
 #define SYS_win_gettext  47
 #define SYS_set_fontsize   48
@@ -3548,6 +3554,9 @@ static long q_last_key(void) { return g_last_key; }
 /* 阶段 8.8: .jui 控件桥 */
 static long q_gui_input(long win, long xywh) {
     return sys3(SYS_win_input, win, xywh, 0);
+}
+static long q_gui_textarea(long win, long xywh) {
+    return sys3(SYS_win_textarea, win, xywh, 0);
 }
 static long q_gui_image(long win, long xywhlen, const void *px) {
     return sys3(SYS_win_image, win, xywhlen, (long)px);
@@ -3993,6 +4002,12 @@ static long q_last_key(void) {
 }
 static long q_gui_input(long win, long xywh) {
     printf("[gui] 输入框 win%ld @(%ld,%ld,%ld,%ld)\n", win,
+           xywh & 0xFFF, (xywh >> 12) & 0xFFF,
+           (xywh >> 24) & 0xFFF, (xywh >> 36) & 0xFFF);
+    return (win - 1) * 16 + (host_ctrl_seq++) + 1;
+}
+static long q_gui_textarea(long win, long xywh) {   /* 12-14 host 桩 */
+    printf("[gui] 大输入区 win%ld @(%ld,%ld,%ld,%ld)\n", win,
            xywh & 0xFFF, (xywh >> 12) & 0xFFF,
            (xywh >> 24) & 0xFFF, (xywh >> 36) & 0xFFF);
     return (win - 1) * 16 + (host_ctrl_seq++) + 1;
