@@ -352,7 +352,16 @@ int wm_poll_key_input(long pid) {
         }
     }
     ps2_event_t ev;
+    static int dbg_eat = 0;              /* 12-13 键盘断流观测 (破案后撤) */
     while (ps2_pop_event(&ev)) {
+        /* 12-13: 断流观测 —— CHAR 到达时焦点状态/属主 pid 一次到位 */
+        if (ev.type == PS2_EV_CHAR && dbg_eat < 8) {
+            dbg_eat++;
+            printk("[kdi] CHAR '%c' focus=%d pid=%d owner=%d type=%d\n",
+                   ev.ch, have_focus, (int)pid,
+                   fwin ? (int)fwin->owner_pid : -1,
+                   fwin ? (int)fwin->ctrls[(g_focus_input - 1) % WM_MAX_CTRLS].type : -1);
+        }
         if (have_focus) {
             int eaten = 0;
             if (ev.type == PS2_EV_CHAR && ev.ch >= 32 && ev.ch < 127) {
