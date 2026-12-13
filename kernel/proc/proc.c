@@ -700,8 +700,12 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
     }
 
     case SYS_win_button: {
-        /* win_button(win, x|(y<<12)|(w<<24), text) -> 控件号 1 基 (高 32)
-         * 阶段 7: a2 高 8 位 pack 字号 (同 label); 按钮文字用该字号 */
+        /* win_button(win, x|(y<<12)|(w<<24)|(h<<36), text) -> 控件号 1 基
+         * 12-13i 根因修复 (截图实锤: 登录/演示应用按钮横贯全屏+无文字):
+         *   原拆宽 (a2>>24)&0xFFFFF 取 20 位 —— qithon 打包 h 在 <<36,
+         *   h≥16 时其低 12 位挤进 w 解码空间: w=110,h=32 → 110|32<<12
+         *   =131182px = 按钮拉到天边, 文字居中在屏外 = "没文字"。
+         *   修: 与 input/image 一致按 12 位掩码 (x:12 y:12 w:12 h:12)。 */
         wm_window_t *w = wm_win((int)a1 - 1);
         if (!w) return 0;
         int widx = (int)a1 - 1;
@@ -711,7 +715,7 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
                           (const char *)a3) < 0) return 0;
         int x = (int)(a2 & 0xFFF);
         int y = (int)((a2 >> 12) & 0xFFF);
-        int bw = (int)((a2 >> 24) & 0xFFFFF);
+        int bw = (int)((a2 >> 24) & 0xFFF);
         if (bw < 30) bw = 30;
         wm_add_button(w, x, y, bw, 32, g_wintext[widx][cidx], 0, 0);
         wm_mark_dirty();
