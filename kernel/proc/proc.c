@@ -939,7 +939,7 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
         /* 12-13g: CHAR/退格且焦点输入框有效 -> 直接喂给输入框,
          * 不再返回用户态 (NWSHOW 无按键绑定时也只是丢弃;
          * 对账实锤 100 个 CHAR 全部被 q_key_poll 拿走丢弃) */
-        if (got && wm_feed_key_input(pid, &ev)) return 0;
+        if (wm_feed_key_input(g_cur ? (long)g_cur->pid : 0, &ev)) return 0;
         /* 10-31f: 壁纸态唤醒 —— 安全模式 + 属主无可见窗口 + 有最小化
          * 窗口: 键盘事件 = 还原。真锁屏态无最小化窗口,
          * 事件塞回队头照常给锁屏进程 (按键解锁语义不变)。 */
