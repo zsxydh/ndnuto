@@ -920,13 +920,43 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
         /* 阶段 8.5: 弹一个键盘事件给用户进程。
          * 返回: 0=无事件; 否则 type(8b) | key(8b)<<8 | ch(8b)<<16 |
          *            ctrl(1b)<<24 | shift(1b)<<25
-         * 阶段 8.11: 按"顶层窗口属主"路由 —— 调用者窗口不在最顶时不弹
-         * (键留在队列等属主 poll)。终端/记事本并存时谁置顶谁拿键,
-         * 不再谁轮询快谁抢走; 无任何应用窗口时维持旧行为 (谁 poll 谁拿)。 */
+         * 阶段 8.11: 按"顶层窗口属主"路由; 无窗口时谁 poll 谁拿。 */
         {
             long fp = wm_key_focus_pid();
             if (fp >= 0 && g_cur && fp != (long)g_cur->pid) return 0;
         }
+        ps2_event_t ev;
+        if (!ps2_pop_event(&ev)) return 0;
+        /* 10-31f: 壁纸态唤醒 —— 安全模式 + 属主无可见窗口 + 有最小化
+         * 窗口: 键盘事件 = 还原。真锁屏态无最小化窗口,
+         * 事件塞回队头照常给锁屏进程 (按键解锁语义不变)。 */
+        if (wm_secure_active() && wm_secure_owner_windowless()) {
+            if (wm_secure_restore_minimized()) return 0;
+            ps2_push_back(&ev);
+        }
+        long r = (long)ev.type | ((long)ev.key << 8) |
+                 ((long)(u8)ev.ch << 16) | ((long)ev.ctrl << 24) |
+                 ((long)ev.shift << 25);
+        return r;
+    }
+        long r = 0;
+        for (;;) {
+            ps2_event_t ev;
+            if (!ps2_pop_event(&ev)) break;
+            /* 10-31f: 壁纸态唤醒 —— 安全模式 + 属主无可见窗口 + 有最小化
+             * 窗口: 键盘事件 = 还原 (与点击同语义)。真锁屏态无最小化窗口,
+             * 事件塞回队头照常给锁屏进程 (按键解锁语义不变)。 */
+            if (wm_secure_active() && wm_secure_owner_windowless()) {
+                if (wm_secure_restore_minimized()) return 0;
+                ps2_push_back(&ev);
+                break;
+            }
+            r = (long)ev.type | ((long)ev.key << 8) |
+                ((long)(u8)ev.ch << 16) | ((long)ev.ctrl << 24) |
+                ((long)ev.shift << 25);
+        }
+        return r;
+    }
         ps2_event_t ev;
         if (!ps2_pop_event(&ev)) return 0;
         /* 10-31f: 壁纸态唤醒 —— 安全模式 + 属主无可见窗口 (登录被最小化后

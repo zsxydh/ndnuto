@@ -107,7 +107,15 @@ int ps2_push_back(const ps2_event_t *ev) {
 
 static void evq_push(u8 type, char ch, u8 key) {
     int n = (evq_tail + 1) % PS2_EVQ_SIZE;
-    if (n == evq_head) return;              /* 队列满: 丢弃新事件 */
+    if (n == evq_head) {
+        /* 12-13c: 队列满丢最旧 (而非丢新) —— 用户实测"长按后键盘永久沉寂"
+         * 的根因: 长按自动重复灌满 64 格, 消费端回填 break 事件塞不进,
+         * 旧实现丢新事件 → 后续按键全灭。丢最旧保最新: 至少最新交互活着,
+         * 队列永远不满死。(中断已关 + head 只有消费者动, 无竞态。) */
+        evq_head = (evq_head + 1) % PS2_EVQ_SIZE;
+        n = (evq_tail + 1) % PS2_EVQ_SIZE;
+        if (n == evq_head) return;          /* size==1 极端防御 */
+    }
     evq[evq_tail].type  = type;
     evq[evq_tail].ch    = ch;
     evq[evq_tail].key   = key;
