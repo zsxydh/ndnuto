@@ -65,7 +65,9 @@ class Editor:
         self.win_title, self.resizable = "NDNUTO 应用", 1
         self.ctrls = []
         self.sel = None
+        self._layer_view = None      # 12-16: None=看全部层
         self._drag = None           # (ctrl, dx, dy) 拖动中
+        self._resize = False        # 12-16: 右下角手柄缩放中
         self._suspend = False       # 属性回填期间挂起 trace
         self._build()
         self.redraw()
@@ -107,9 +109,40 @@ class Editor:
             ttk.Entry(f, textvariable=v).pack(side="left", fill="x", expand=True)
             v.trace_add("write", lambda *a, k=key: self.on_prop(k))
             self.vars[key] = v
-        ttk.Button(prop, text="窗口属性", command=self.win_props).pack(pady=8)
+        # 12-16: 窗口属性面板化 (不再弹对话框; 手改宽高标题)
+        wf = ttk.LabelFrame(prop, text="窗口")
+        wf.pack(fill="x", padx=4, pady=6)
+        self.wvars = {}
+        for key, label in (("ww", "宽"), ("wh", "高"), ("wt", "标题")):
+            f = ttk.Frame(wf)
+            f.pack(fill="x", padx=4, pady=1)
+            ttk.Label(f, text=label, width=4).pack(side="left")
+            v = tk.StringVar()
+            ttk.Entry(f, textvariable=v).pack(side="left", fill="x", expand=True)
+            v.trace_add("write", lambda *a, k=key: self.on_winvar(k))
+            self.wvars[key] = v
+        self.win_chk = tk.IntVar(value=1)
+        self.win_chk.trace_add("write", lambda *_: self.on_winchk())
+        ttk.Checkbutton(wf, text="可拉伸", variable=self.win_chk).pack(anchor="w")
+        # 12-16: 图层板 (layer 板块管理; "全部" 模式看所有)
+        lf = ttk.LabelFrame(prop, text="图层")
+        lf.pack(fill="both", expand=True, padx=4, pady=4)
+        self.layer_list = tk.Listbox(lf, height=6, exportselection=False)
+        self.layer_list.pack(fill="both", expand=True, padx=2, pady=2)
+        self.layer_list.bind("<<ListboxSelect>>", self.on_layer_pick)
+        btnf = ttk.Frame(lf)
+        btnf.pack(fill="x", pady=2)
+        ttk.Button(btnf, text="加层", command=self.layer_add, width=6).pack(side="left", padx=1)
+        ttk.Button(btnf, text="删层", command=self.layer_del, width=6).pack(side="left", padx=1)
+        # 当前选中控件的 layer 改到选中层
+        ttk.Button(lf, text="把控件移入选中层", command=self.move_sel_to_layer).pack(pady=2)
 
-        self.status = ttk.Label(self.root, text="点选控件后拖动; 顶栏添加控件", anchor="w")
+        # 12-16: Ctrl+S 快速保存 (记住上次路径, 免每次导出对话框)
+        self.last_path = None
+        self.root.bind("<Control-s>", lambda e: self.quick_save())
+        ttk.Button(prop, text="快速保存 (Ctrl+S)", command=self.quick_save).pack(pady=4)
+
+        self.status = ttk.Label(self.root, text="点选控件后拖动; 右下角白点调大小; Ctrl+S 保存", anchor="w")
         self.status.pack(fill="x")
 
     # ---------- 画布交互 ----------
@@ -137,14 +170,28 @@ class Editor:
 
     def on_press(self, e):
         self.sel = None
+        self._drag = None
+        self._resize = False
         for c in reversed(self.ctrls):
             if c.contains(e.x, e.y):
-                self.sel = c
-                self._drag = (c, e.x - c.x, e.y - c.y)
+                # 12-16: 命中右下角 10px 手柄 -> 缩放模式, 否则拖动
+                if (e.x >= c.x + c.w - 10 and e.y >= c.y + c.h - 10
+                        and c.tp in ("button", "input", "textarea", "scroll")):
+                    self.sel = c
+                    self._resize = True
+                else:
+                    self.sel = c
+                    self._drag = (c, e.x - c.x, e.y - c.y)
                 break
         self.redraw()
 
     def on_drag(self, e):
+        if self._resize and self.sel:
+            # 12-16: 拖手柄 -> 改 w/h (最小 12)
+            self.sel.w = max(12, e.x - self.sel.x)
+            self.sel.h = max(12, e.y - self.sel.y)
+            self.redraw_light()
+            return
         if not self._drag:
             return
         c, dx, dy = self._drag
@@ -153,6 +200,7 @@ class Editor:
 
     def on_release(self, e):
         self._drag = None
+        self._resize = False
         self.redraw()
 
     # ---------- 属性面板 ----------
@@ -168,6 +216,119 @@ class Editor:
         else:
             setattr(c, key, raw)
         self.redraw_light()
+
+    # 12-16: 窗口可拉伸勾选
+    def on_winchk(self):
+        if self._suspend:
+            return
+        self.resizable = self.win_chk.get()
+        self.redraw_light()
+
+    # 12-16: 窗口属性面板实时 (宽/高/标题/可拉伸)
+    def on_winvar(self, key):
+        if self._suspend:
+            return
+        raw = self.wvars[key].get()
+        if key == "wt":
+            self.win_title = raw
+        elif raw.isdigit():
+            if key == "ww":
+                self.win_w = max(80, int(raw))
+            elif key == "wh":
+                self.win_h = max(80, int(raw))
+        self.redraw_light()
+
+    # 12-16: 图层管理 ------------------------------------------------
+    def layers(self):
+        """全部 layer 名 (含 ''=主层; 按出现序)"""
+        seen = []
+        for c in self.ctrls:
+            if c.layer not in seen:
+                seen.append(c.layer)
+        return seen
+
+    def layer_add(self):
+        name = simpledialog.askstring("加层", "层名 (留空=主层):", parent=self.root)
+        if name is None:
+            return
+        if name and make_jui.kw_prefix_bad(name):
+            messagebox.showwarning("层名非法", "层名以 qithon 关键字开头, 会切碎!")
+            return
+        if name == "全部":
+            messagebox.showwarning("层名非法", "'全部' 是保留名")
+            return
+        self._layer_view = name if name else ""
+        self.refresh_layers(select=name if name else "")
+
+    def layer_del(self):
+        sel = self.layer_list.curselection()
+        if not sel:
+            return
+        name = self.layer_list.get(sel[0])
+        real = "" if name == "(主层)" else name
+        n = sum(1 for c in self.ctrls if c.layer == real)
+        if n and not messagebox.askyesno("删层", f"层 '{name}' 有 {n} 个控件, 一起删?"):
+            return
+        self.ctrls = [c for c in self.ctrls if c.layer != real]
+        if self.sel and self.sel.layer == real:
+            self.sel = None
+        self._layer_view = None
+        self.redraw()
+
+    def on_layer_pick(self, _e=None):
+        sel = self.layer_list.curselection()
+        if not sel:
+            return
+        name = self.layer_list.get(sel[0])
+        self._layer_view = None if name == "全部" else ("" if name == "(主层)" else name)
+        self.redraw()
+
+    def move_sel_to_layer(self):
+        if not self.sel:
+            self.status.config(text="先选中一个控件")
+            return
+        sel = self.layer_list.curselection()
+        if not sel:
+            self.status.config(text="先在图层列表选一层")
+            return
+        name = self.layer_list.get(sel[0])
+        self.sel.layer = "" if name in ("(主层)", "全部") else name
+        self.redraw()
+
+    def refresh_layers(self, select=None):
+        self.layer_list.delete(0, "end")
+        self.layer_list.insert("end", "全部")
+        for l in self.layers():
+            self.layer_list.insert("end", l if l else "(主层)")
+        if select is not None:
+            for i in range(self.layer_list.size()):
+                if self.layer_list.get(i) == (select if select else "(主层)"):
+                    self.layer_list.selection_set(i)
+                    break
+
+    # 12-16: 快速保存 (Ctrl+S; 无上次路径时才弹) --------------------
+    def quick_save(self):
+        text = self.to_juit()
+        errs = make_jui.check_lines(text)
+        errs += ["控件 %d (%s) 缺 id" % (i, c.tp)
+                 for i, c in enumerate(self.ctrls, 1) if not c.id]
+        if errs:
+            messagebox.showerror("校验错误", "\n".join(errs))
+            return
+        if not self.last_path:
+            p = filedialog.asksaveasfilename(title="保存 .jui (之后 Ctrl+S 不再弹)",
+                                             defaultextension=".jui",
+                                             filetypes=[("JUI 界面", "*.jui")],
+                                             initialdir=self._apps_dir())
+            if not p:
+                return
+            self.last_path = p
+        blob = make_jui.build_jui(text)
+        with open(self.last_path, "wb") as f:
+            f.write(blob)
+        ok = make_jui.dump_jui(blob) == text
+        self.status.config(text="已保存 %s (%d B) %s"
+                           % (self.last_path, len(blob), "OK" if ok else "回读不一致!"))
 
     def win_props(self):
         w = simpledialog.askinteger("窗口", "宽", initialvalue=self.win_w,
@@ -202,6 +363,10 @@ class Editor:
         if self.resizable == 0:
             cv.create_text(self.win_w - 6, 4, text="锁", anchor="ne", fill="white")
         for c in self.ctrls:
+            # 12-16: 图层视图过滤 (选中某层时只画该层; None=全部)
+            lv = getattr(self, "_layer_view", None)
+            if lv is not None and c.layer != lv:
+                continue
             sel = (c is self.sel)
             edge = ("#D00", 2) if sel else ("#666", 1)
             if c.tp == "button":
@@ -228,6 +393,14 @@ class Editor:
                 frac_h = max(10, (c.h - 4) // 4)
                 cv.create_rectangle(c.x + 2, frac_top, c.x + c.w - 2,
                                     frac_top + frac_h, fill="#506070", outline="")
+            # 12-16: 选中控件右下角缩放手柄 (白点) + 图层名标注
+            if sel and c.tp in ("button", "input", "textarea", "scroll"):
+                cv.create_oval(c.x + c.w - 8, c.y + c.h - 8,
+                               c.x + c.w + 2, c.y + c.h + 2,
+                               fill="#FFF", outline="#D00", width=2)
+            if c.layer:
+                cv.create_text(c.x + c.w, c.y - 10, text="[" + c.layer + "]",
+                               anchor="se", fill="#888")
         # 属性面板回填 (挂起 trace, 断递归)
         if fill_props and self.sel:
             self._suspend = True
@@ -238,6 +411,16 @@ class Editor:
             for k, v in vals.items():
                 self.vars[k].set(str(v))
             self._suspend = False
+        # 12-16: 窗口属性面板回填 + 图层列表刷新 (suspend 保护)
+        if fill_props:
+            self._suspend = True
+            self.wvars["ww"].set(str(self.win_w))
+            self.wvars["wh"].set(str(self.win_h))
+            self.wvars["wt"].set(self.win_title)
+            self.win_chk.set(self.resizable)
+            self._suspend = False
+            if hasattr(self, "layer_list"):
+                self.refresh_layers()
         # 状态栏 (选中 + 关键字预警)
         if self.sel:
             bad = make_jui.kw_prefix_bad(self.sel.id) if self.sel.id else None
@@ -246,7 +429,8 @@ class Editor:
                 msg += "  ⚠ id 以关键字『%s』开头, 会切碎!" % bad
             self.status.config(text=msg, foreground="#B00" if bad else "#333")
         else:
-            self.status.config(text="点选控件后拖动; 顶栏添加控件", foreground="#333")
+            self.status.config(text="点选控件后拖动; 右下角白点调大小; Ctrl+S 保存",
+                               foreground="#333")
 
     # ---------- 文本 <-> 模型 ----------
 
@@ -274,6 +458,8 @@ class Editor:
             elif tp in CN:
                 self.ctrls.append(Ctrl(tp, **kv))
         self.sel = None
+        self._layer_view = None
+        self.last_path = None      # 12-16: 载入新文件后旧快速保存路径作废
         self.redraw()
 
     # ---------- 文件 ----------
