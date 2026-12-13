@@ -109,7 +109,7 @@ def check_lines(text: str):
             if "=" in p:
                 k, v = p.split("=", 1)
                 kv[k] = v
-        if tp not in ("button", "label", "input", "image", "scroll"):
+        if tp not in ("button", "label", "input", "image", "scroll", "textarea"):
             errs.append(f"L{ln}: 未知控件类型 '{tp}'")
             continue
         if not kv.get("id"):
