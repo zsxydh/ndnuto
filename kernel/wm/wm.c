@@ -338,29 +338,55 @@ int wm_poll_key_input(long pid) {
     int have_focus = 0;
     wm_ctrl_t *c = 0;
     wm_window_t *fwin = 0;
+    int kd_stage = 0;                   /* 12-13 观测: 焦点判定断在哪级 */
     if (g_focus_input >= 1) {
         int wi = (g_focus_input - 1) / WM_MAX_CTRLS;
         int ci = (g_focus_input - 1) % WM_MAX_CTRLS;
         if (wi < WM_MAX_WINDOWS && ci < WM_MAX_CTRLS) {
             wm_window_t *win = &g_windows[wi];
+            kd_stage = 1;               /* 索引合法 */
             if (!win->dead && win->visible && win->ctrl_count > ci &&
                 win->owner_pid == pid && win->ctrls[ci].type == WM_CTRL_INPUT) {
                 c = &win->ctrls[ci];
                 fwin = win;
                 have_focus = 1;
+            } else {
+                /* 记录失败原因 (第一个不满足的条件): 1=dead 2=!visible
+                 * 3=ctrl_count不足 4=owner不匹配 5=非INPUT */
+                if (win->dead) kd_stage = 10;
+                else if (!win->visible) kd_stage = 20;
+                else if (!(win->ctrl_count > ci)) kd_stage = 30;
+                else if (win->owner_pid != pid) kd_stage = 40;
+                else if (win->ctrls[ci].type != WM_CTRL_INPUT) kd_stage = 50;
             }
         }
     }
+    (void)kd_stage;
     ps2_event_t ev;
-    /* 12-13 键盘断流观测 v2 (每 5000 次调用一行摘要, 破案后撤):
-     * calls=本函数调用次数 pop=累计弹出 eat=被输入框吃 hold=回填
-     * focus_id=g_focus_input 原始值(-1=从未点击/被清) have=判定结果 */
+    /* 12-13 键盘断流观测 v3 (每 5000 轮一条; 破案后撤):
+     * stage: 0=focus_id<1(无焦点) 1=通过 10=win dead 20=不可见
+     * 30=ctrl_count不足 40=owner不匹配 50=控件非INPUT
+     * dt/dv/cc/ow/ty = 目标窗口与控件五元组原始值 (失败时也能看) */
     static long kd_calls = 0, kd_pop = 0, kd_eat = 0, kd_hold = 0;
+    static int kd_dtw = -9, kd_dvw = -9, kd_ccw = -9, kd_oww = -9, kd_tyw = -9;
     kd_calls++;
+    if (g_focus_input >= 1) {
+        int wi = (g_focus_input - 1) / WM_MAX_CTRLS;
+        int ci = (g_focus_input - 1) % WM_MAX_CTRLS;
+        if (wi < WM_MAX_WINDOWS) {
+            kd_dtw = g_windows[wi].dead;
+            kd_dvw = g_windows[wi].visible;
+            kd_ccw = g_windows[wi].ctrl_count;
+            kd_oww = g_windows[wi].owner_pid;
+            kd_tyw = ci < g_windows[wi].ctrl_count ?
+                     (int)g_windows[wi].ctrls[ci].type : -9;
+        }
+    }
     if (kd_calls % 5000 == 1)
-        printk("[kd] calls=%d pop=%d eat=%d hold=%d focus_id=%d have=%d pid=%d\n",
+        printk("[kd] c=%d p=%d e=%d h=%d f=%d hv=%d pid=%d st=%d win[dt=%d dv=%d cc=%d ow=%d ty=%d]\n",
                (int)kd_calls, (int)kd_pop, (int)kd_eat, (int)kd_hold,
-               g_focus_input, have_focus, (int)pid);
+               g_focus_input, have_focus, (int)pid, kd_stage,
+               kd_dtw, kd_dvw, kd_ccw, kd_oww, kd_tyw);
     while (ps2_pop_event(&ev)) {
         kd_pop++;
         if (have_focus) {
