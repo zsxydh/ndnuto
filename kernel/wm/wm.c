@@ -352,16 +352,17 @@ int wm_poll_key_input(long pid) {
         }
     }
     ps2_event_t ev;
-    static int dbg_eat = 0;              /* 12-13 键盘断流观测 (破案后撤) */
+    /* 12-13 键盘断流观测 v2 (每 5000 次调用一行摘要, 破案后撤):
+     * calls=本函数调用次数 pop=累计弹出 eat=被输入框吃 hold=回填
+     * focus_id=g_focus_input 原始值(-1=从未点击/被清) have=判定结果 */
+    static long kd_calls = 0, kd_pop = 0, kd_eat = 0, kd_hold = 0;
+    kd_calls++;
+    if (kd_calls % 5000 == 1)
+        printk("[kd] calls=%d pop=%d eat=%d hold=%d focus_id=%d have=%d pid=%d\n",
+               (int)kd_calls, (int)kd_pop, (int)kd_eat, (int)kd_hold,
+               g_focus_input, have_focus, (int)pid);
     while (ps2_pop_event(&ev)) {
-        /* 12-13: 断流观测 —— CHAR 到达时焦点状态/属主 pid 一次到位 */
-        if (ev.type == PS2_EV_CHAR && dbg_eat < 8) {
-            dbg_eat++;
-            printk("[kdi] CHAR '%c' focus=%d pid=%d owner=%d type=%d\n",
-                   ev.ch, have_focus, (int)pid,
-                   fwin ? (int)fwin->owner_pid : -1,
-                   fwin ? (int)fwin->ctrls[(g_focus_input - 1) % WM_MAX_CTRLS].type : -1);
-        }
+        kd_pop++;
         if (have_focus) {
             int eaten = 0;
             if (ev.type == PS2_EV_CHAR && ev.ch >= 32 && ev.ch < 127) {
@@ -369,7 +370,7 @@ int wm_poll_key_input(long pid) {
                 if (len < 120) {
                     char *t = (char *)c->text;
                     t[len] = ev.ch; t[len + 1] = 0;
-                    eaten = 1; updated = 1;
+                    eaten = 1; updated = 1; kd_eat++;
                 }
             } else if (ev.type == PS2_EV_KEY && ev.key == PS2_KEY_BACKSPACE) {
                 int len = (int)kstrlen(c->text);
@@ -382,7 +383,7 @@ int wm_poll_key_input(long pid) {
             if (eaten) continue;
         }
         /* 不吃的 (无焦点 / 非打印键): 暂存, 弹空后原序回填给用户态 */
-        if (held < 32) g_kb_hold[held++] = ev;
+        if (held < 32) { g_kb_hold[held++] = ev; kd_hold++; }
     }
     /* 先进后出地 push_back = 逆序插入队头, 批量结果恢复原序 */
     for (int i = held - 1; i >= 0; i--) ps2_push_back(&g_kb_hold[i]);
