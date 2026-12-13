@@ -116,12 +116,10 @@ compile() {
   local src="$1"
   local obj="${src%.*}.o"
   local extra=""
-  # 增量编译: .o 比源文件新就跳过 (CI 缓存恢复后只编改过的文件)
-  if [ -f "$obj" ] && [ "$obj" -nt "$src" ]; then
-    echo "-- SKIP $obj (up to date)"
-    OBJS="$OBJS $obj"
-    return
-  fi
+  # 12-13 删增量跳过: CI 的 .o 缓存恢复后 mtime 早于新 checkout 的源文件
+  # → 永远判断"up to date"跳过重编 → 改动静默丢失 (实锤: #48 的 proc.c
+  # 修改未进 ISO, [sk] 字符串 NOT IN ISO)。本地构建机缓存已退役,
+  # CI 每次全新 checkout + 清理, 全量编译才正确 (~40s 可接受)。
   # 10-16: 内核全程不保存/恢复 FPU (x87/SSE) 上下文 —— 踩坏用户态 xmm 的隐患。
   # jpeg.c / wallpaper.c 在 -O2 下会被 gcc 自动向量化出 pxor/movaps/movups/paddb,
   # 故这两个文件单独禁向量寄存器 (实测加后 SSE 数 11->0 / 4->0, 产物字节一致)。
@@ -160,6 +158,7 @@ compile mm/kheap.c
 compile mm/pmm.c
 compile mm/vmm.c
 compile proc/proc.c
+compile proc/kthread.c
 compile proc/syscall_entry.S
 compile wm/wm.c
 compile fs/ramfs.c

@@ -35,6 +35,7 @@
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "proc/proc.h"       /* 进程/调度/系统调用 (M2) */
+#include "proc/kthread.h"    /* 12-MT: 协作式内核线程 */
 #include "wm/wm.h"           /* 窗口管理器 (M4) */
 #include "fs/ramfs.h"        /* 内存文件系统 (阶段5地基) */
 
@@ -464,6 +465,10 @@ void kmain(handoff_t *handoff) {
 
     /* ---- 阶段 9a (8.23): 用户表初始化 (种子 /etc/用户.jky; 无则保底管理员) ---- */
     user_init("/etc/用户.jky");
+
+    /* ---- 12-MT: 启动内核线程 (渲染线程化第一步) ----
+     * 锁屏渲染线程: 25Hz 条带动画 + DAMAGE 提交, 独立于进程轮询节拍 */
+    kthread_start("lockrender", wm_lockscreen_thread, 0, 4);
 
     /* ---- 阶段 9a (8.23): 开机进登录界面 (登录.jky 验证后 exec 桌面) ----
      * 老启动桌面直接 spawn 改为登录链: 登录成功 -> setuid -> 运行文件("/apps/桌面.jky") */

@@ -30,6 +30,7 @@
  * 不同内容, 即地址空间隔离的实证。
  * ============================================================ */
 #include "proc.h"
+#include "kthread.h"        /* 12-MT: 协作式内核线程 */
 #include "../mm/pmm.h"
 #include "../mm/vmm.h"
 #include "../fs/ramfs.h"
@@ -592,13 +593,12 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
          *      登录/UAC 等有自己窗口的应用走正常 win_poll 渲染, 此前
          *      条件过宽导致双渲染管线互踩 (yield 钩子整屏 blit 壁纸把
          *      属主窗口的正常窗口响应/键盘轮询全挤塌)。
-         * 2) 节流 (10-17): 30 tick ~3Hz 只够时钟秒针。10-31 用户实报"开机锁屏
-         *    鼠标超级卡" —— 光标 3 帧/秒完全不可用; 且 300ms 刷新下屏幕显示
-         *    坐标与实际坐标脱节, 用户点击时 VMware grab 跳变被误判成手势
-         *    ("摁一下锁屏就开了")。提到 2 tick (50Hz): 锁屏进程独占 CPU
-         *    (无窗口锁屏态是唯一进程), 3MB blit 20ms 一次不挤别人; 10-17
-         *    担心的"登录应用双渲染管线互踩"已由 wm_secure_owner_windowless()
-         *    排除 (有窗口的应用不走此钩子)。 */
+         *   2) 节流 (10-17): 30 tick ~3Hz 只够时钟秒针。10-31 用户实报
+         *      "开机锁屏鼠标超级卡" —— 光标 3 帧/秒完全不可用; 提到
+         *      2 tick (50Hz): 锁屏进程独占 CPU (无窗口锁屏态是唯一进程),
+         *      3MB blit 20ms 一次不挤别人。
+         * 12-MT: kthread_sched 在此运行 (渲染线程化第一步) */
+        kthread_sched(g_tick_total);
         if (wm_secure_owner_windowless()) {
             static u64 sec_last_tick = 0;
             u64 now = g_tick_total;
@@ -1462,6 +1462,7 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
                 proc_t *next = pick_next(g_cur);
                 if (next && next != g_cur) switch_to(next);
             }
+            kthread_sched(g_tick_total);   /* 12-MT: hlt 间隙也喂线程 */
             __asm__ volatile("hlt");
         }
         return 0;

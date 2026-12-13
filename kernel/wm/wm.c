@@ -1918,6 +1918,26 @@ static void lock_anim_step(void) {
     fb_damage_add(LHINT_X(), LHINT_Y, LHINT_W, LHINT_H);
 }
 
+/* ---- 12-MT: 锁屏渲染线程 (第一个内核线程) ----
+ * 由 kthread 基础设施每 4 tick (25Hz) 调一次; 到期时若处于锁屏态
+ * 就跑一步条带动画。此前这段驱动挤在 wm_sys_poll 的进程轮询路径里,
+ * qithon 全速空转时每轮都做 tick 判定; 独立线程化后进程怎么转都不
+ * 影响动画节拍 (渲染线程化第一步实证)。 */
+void wm_lockscreen_thread(void *arg) {
+    (void)arg;
+    if (g_secure_mode && wm_secure_owner_windowless())
+        lock_anim_step();
+    /* 顺手提交: 光标与脏区 (锁屏下高优) */
+    if (fb_damage_active() && g_cur_px >= 0 &&
+        fb_damage_hits(g_cur_px, g_cur_py, 32, 32)) {
+        cursor_layer_hide();
+        fb_damage_blit();
+        cursor_layer_show(g_mouse_x, g_mouse_y);
+    } else if (fb_damage_active()) {
+        fb_damage_blit();
+    }
+}
+
 long wm_sys_poll(long pid) {
     /* 1. 泵输入 (IRQ 模式下为 no-op, 事件已由中断入队) */
     ps2_poll();
