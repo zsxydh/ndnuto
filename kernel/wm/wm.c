@@ -331,6 +331,42 @@ const char *wm_ctrl_text(int ctrl_id) {
  * 用户态 取按键 永远收不到队列后部 (心跳实锤: 打字半天"键 1"纹丝不动)。
  * 改法: 一次弹空队列逐个分类 —— 可打印/退格给输入框, 其余堆到用户
  * 态队列 (顺序保持), 双方都畅通。 */
+/* 12-13g: 系统调用侧直喂 —— SYS_key_poll 弹到 CHAR/退格且焦点输入框
+ * 有效时直接把字符追加进文本, 返回 1 (事件已消费)。
+ * 对账实锤: 事件到达瞬间总落在 NWSHOW 的 q_key_poll
+ * 轰炸窗口 (317万次调用拿走全部 CHAR), wm_sys_poll 侧
+ * 永远扑空 —— 判定与消费分离就有竞速窗口, 合一即无。 */
+int wm_feed_key_input(long pid, const void *evp) {
+    const ps2_event_t *ev = (const ps2_event_t *)evp;
+    if (g_focus_input < 1) return 0;
+    int wi = (g_focus_input - 1) / WM_MAX_CTRLS;
+    int ci = (g_focus_input - 1) % WM_MAX_CTRLS;
+    if (wi >= WM_MAX_WINDOWS || ci >= WM_MAX_CTRLS) return 0;
+    wm_window_t *win = &g_windows[wi];
+    if (win->dead || !win->visible || win->ctrl_count <= ci) return 0;
+    if (win->owner_pid != pid) return 0;
+    wm_ctrl_t *c = &win->ctrls[ci];
+    if (c->type != WM_CTRL_INPUT) return 0;
+    int eaten = 0;
+    if (ev->type == PS2_EV_CHAR && ev->ch >= 32 && ev->ch < 127) {
+        int len = (int)kstrlen(c->text);
+        if (len < 120) {
+            char *t = (char *)c->text;
+            t[len] = ev->ch; t[len + 1] = 0;
+            eaten = 1;
+        }
+    } else if (ev->type == PS2_EV_KEY && ev->key == PS2_KEY_BACKSPACE) {
+        int len = (int)kstrlen(c->text);
+        if (len > 0) {
+            char *t = (char *)c->text;
+            t[len - 1] = 0;
+            eaten = 1;
+        }
+    }
+    if (eaten) g_kb_dirty_win = wi;
+    return eaten;
+}
+
 int wm_poll_key_input(long pid) {
     static ps2_event_t g_kb_hold[32];   /* 非输入框键: 暂存后原序回填, 保序 */
     int held = 0;

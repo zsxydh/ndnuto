@@ -77,6 +77,7 @@ int  wm_ctrl_set_pos(int ctrl_id, int x, int y);  /* 0=成功 */
 int  wm_secure_mode(int on, int owner_pid);
 int  wm_secure_active(void);
 int  wm_secure_owner_windowless(void);   /* 10-17: 无窗口锁屏态(yield渲染钩子专用) */
+int  wm_feed_key_input(long pid, const void *ev); /* 12-13g: sys侧直喂焦点输入框(1=已吃) */
 int  wm_secure_restore_minimized(void);  /* 10-31f: 锁屏态唤醒(还原属主最小化窗口, 点击/键盘共用) */
 long wm_mouse_pos(void);
 void wm_mouse_warp(int x, int y);      /* 10-31i: 光标归中 (锁屏手势解锁后) */
