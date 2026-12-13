@@ -925,8 +925,17 @@ static long syscall_dispatch_impl(long nr, long a1, long a2, long a3) {
             long fp = wm_key_focus_pid();
             if (fp >= 0 && g_cur && fp != (long)g_cur->pid) return 0;
         }
+        /* 12-13 观测: 本接口消费/CHAR 计数 (与 wm_poll_key_input 的 kd
+         * 计数对比: 双方谁把 CHAR 拿走了; 破案后撤) */
+        static long skey_pop = 0, skey_char = 0;
+        skey_pop++;
         ps2_event_t ev;
-        if (!ps2_pop_event(&ev)) return 0;
+        int got = ps2_pop_event(&ev);
+        if (got && ev.type == PS2_EV_CHAR) skey_char++;
+        if (skey_pop % 500 == 1)
+            printk("[sk] pop=%d char=%d got=%d\n",
+                   (int)skey_pop, (int)skey_char, got);
+        if (!got) return 0;
         /* 10-31f: 壁纸态唤醒 —— 安全模式 + 属主无可见窗口 + 有最小化
          * 窗口: 键盘事件 = 还原。真锁屏态无最小化窗口,
          * 事件塞回队头照常给锁屏进程 (按键解锁语义不变)。 */

@@ -332,7 +332,7 @@ const char *wm_ctrl_text(int ctrl_id) {
  * 改法: 一次弹空队列逐个分类 —— 可打印/退格给输入框, 其余堆到用户
  * 态队列 (顺序保持), 双方都畅通。 */
 int wm_poll_key_input(long pid) {
-    static ps2_event_t g_kb_hold[32];   /* 非输入框键: 暂存后回填, 保序 */
+    static ps2_event_t g_kb_hold[32];   /* 非输入框键: 暂存后原序回填, 保序 */
     int held = 0;
     int updated = 0;
     int have_focus = 0;
@@ -351,8 +351,6 @@ int wm_poll_key_input(long pid) {
                 fwin = win;
                 have_focus = 1;
             } else {
-                /* 记录失败原因 (第一个不满足的条件): 1=dead 2=!visible
-                 * 3=ctrl_count不足 4=owner不匹配 5=非INPUT */
                 if (win->dead) kd_stage = 10;
                 else if (!win->visible) kd_stage = 20;
                 else if (!(win->ctrl_count > ci)) kd_stage = 30;
