@@ -20,12 +20,73 @@
 #include "../../drivers/ps2.h"
 #include "../../proc/proc.h"
 #include "../../lib/print.h"
+#include "../../fb/fb.h"
+#include "../../fb/font.h"
 
 /* ---------------- PIC (8259) ---------------- */
 #define PIC1_CMD 0x20
 #define PIC2_CMD 0xA0
 #define PIC_EOI  0x20
 #define IRQ_BASE 32
+
+/* 12-13: 死机画面 (用户点名) —— 异常时把错误画到屏幕, 不用开串口看。
+ * BSOD 式: 蓝底白字 + 顶部红条 + 异常号/RIP/CR2。串口打印在画屏之前,
+ * 屏画不动时(异常嵌套)至少串口已有全部现场 (串口优先原则)。 */
+static void crash_screen(u32 v, const char *name, u64 rip, u64 cr2) {
+    u64 saved_cr3 = 0;
+    /* 异常可能发生在用户 CR3 下 (fb 物理地址未必映射) —— 切内核页表再画 */
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(saved_cr3));
+    if (saved_cr3 != proc_kernel_cr3())
+        __asm__ volatile ("mov %0, %%cr3" : : "r"(proc_kernel_cr3()) : "memory");
+    fb_set_target(0);                       /* 直写真屏 (跳过离屏+合成) */
+    fb_draw_rect(0, 0, fb_width(), fb_height(), 0x1E3A8A);   /* 蓝底 */
+    fb_draw_rect(0, 0, fb_width(), 4, 0xD64545);             /* 顶部红条 */
+    font_draw_text_sz(24, 40, "NDNUTO 遇到问题, 已停止运行",
+                      0xFFFFFF, 0x1E3A8A, 32);
+    font_draw_text_sz(24, 110, "详情见串口日志 (serial.log)",
+                      0xB8CCE8, 0x1E3A8A, 16);
+    /* 行1: 异常号 + 名 */
+    {
+        char l1[96]; int i = 0;
+        const char *p = "异常: ";
+        while (*p) l1[i++] = *p++;
+        if (v >= 10) l1[i++] = (char)('0' + v / 10);
+        l1[i++] = (char)('0' + v % 10); l1[i++] = ' ';
+        p = name; while (*p && i < 90) l1[i++] = *p++;
+        l1[i] = 0;
+        font_draw_text_sz(24, 150, l1, 0xFFFFFF, 0x1E3A8A, 20);
+    }
+    /* 行2: RIP (手工 16 进制到栈 buf, printk 不适用 UI) */
+    {
+        char l2[96]; int i = 0;
+        const char *p = "RIP: 0x";
+        while (*p) l2[i++] = *p++;
+        const char *hex = "0123456789ABCDEF";
+        u64 val = rip; int started = 0;
+        for (int s = 60; s >= 0; s -= 4) {
+            int d = (int)((val >> s) & 0xF);
+            if (d || started || s == 0) { l2[i++] = hex[d]; started = 1; }
+        }
+        l2[i] = 0;
+        font_draw_text_sz(24, 185, l2, 0xFFFFFF, 0x1E3A8A, 20);
+    }
+    /* 行3: CR2 (#PF 才有) */
+    if (v == 14) {
+        char l3[96]; int i = 0;
+        const char *p = "出错地址: 0x";
+        while (*p) l3[i++] = *p++;
+        const char *hex = "0123456789ABCDEF";
+        u64 val = cr2; int started = 0;
+        for (int s = 60; s >= 0; s -= 4) {
+            int d = (int)((val >> s) & 0xF);
+            if (d || started || s == 0) { l3[i++] = hex[d]; started = 1; }
+        }
+        l3[i] = 0;
+        font_draw_text_sz(24, 220, l3, 0xFFFFFF, 0x1E3A8A, 20);
+    }
+    font_draw_text_sz(24, 280, "请关机重启虚拟机 (串口日志已保存完整现场)",
+                      0xB8CCE8, 0x1E3A8A, 16);
+}
 
 static inline void outb_pic(u16 p, u8 v) {
     __asm__ volatile ("outb %0, %1" : : "a"(v), "Nd"(p));
@@ -73,11 +134,11 @@ void isr_handler(isr_frame_t *frame) {
                (void*)frame->rcx, (void*)frame->rdx);
         printk("    RSI=%p RDI=%p RBP=%p\n",
                (void*)frame->rsi, (void*)frame->rdi, (void*)frame->rbp);
+        u64 cr2_val = 0;
         if (v == 14) {
             /* #PF: CR2 = 出错的虚拟地址 */
-            u64 cr2;
-            __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
-            printk("    CR2=%p (faulting vaddr)\n", (void*)cr2);
+            __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2_val));
+            printk("    CR2=%p (faulting vaddr)\n", (void*)cr2_val);
         }
         if (v == 13) {
             /* 阶段 6 排障: #GP 时转储中断返回帧 + 段寄存器 + STAR/EFER 现场 */
@@ -121,6 +182,10 @@ void isr_handler(isr_frame_t *frame) {
         printk("\n!!! IRQ %u (spurious?)\n", v);
     }
     (void)has_err_code;
+
+    /* 12-13: 死机画面 —— 串口已打完, 屏幕呈现 (用户点名: 冻结时不知道
+     * 发生了什么, 要 BSOD 式画面) */
+    if (v < 32) crash_screen(v, g_exc_names[v], frame->rip, cr2_val);
 
     /* M1: 简单死循环。M2 起可 kill 进程或恢复。 */
     for (;;) __asm__ volatile ("hlt");

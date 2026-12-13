@@ -134,6 +134,19 @@ static int q_strcmp(const char *a, const char *b) {
     return (u8)*a - (u8)*b;
 }
 static void q_sout(const char *s) { q_out(s, q_strlen(s)); }
+/* 12-12d: 零池分配数字打印 (栈buf+翻转; 诊断/心跳专用 —— q_fmt_i 走池,
+ * 循环或池满路径里用它 = 池泄漏/递归自爆, 10-31g 与 12-13 两案之训) */
+static void q_out_num(i64 v) {
+    char nb[24]; int nn = 0;
+    if (v < 0) { q_out("-", 1); v = -v; }
+    if (v == 0) nb[nn++] = '0';
+    while (v > 0 && nn < 22) { nb[nn++] = (char)('0' + (v % 10)); v /= 10; }
+    /* nb 是低位在前, 就地翻转 */
+    for (int i = 0; i < nn / 2; i++) {
+        char t = nb[i]; nb[i] = nb[nn - 1 - i]; nb[nn - 1 - i] = t;
+    }
+    q_out(nb, nn);
+}
 
 /* freestanding 下 gcc 可能对结构体拷贝/清零发出 memset/memcpy 调用, 补齐符号 */
 #ifndef QITHON_HOST_TEST
@@ -208,17 +221,20 @@ static char *q_strdup(const char *p, int len) {
             }
         }
         if (g_strs_top + STR_HDR + len + 1 > STR_MAX) {
-            /* 10-31g: 池满前打池状态 (下次爆池串口直接可见 top/free_n/gc)
-             * —— 诊断自身的 q_fmt_i 若也分配失败会递归 q_fail, 无害 (都终归 exit) */
-            q_sout("[qithon] 池满诊断: top=");
-            { char *s = q_fmt_i((i64)g_strs_top); q_sout(s); }
-            q_sout(" free_n=");
-            { char *s = q_fmt_i((i64)g_free_n); q_sout(s); }
-            q_sout(" gc=");
-            { char *s = q_fmt_i((i64)g_str_gc_runs); q_sout(s); }
-            q_sout(" req=");
-            { char *s = q_fmt_i((i64)len); q_sout(s); }
-            q_sout("\n");
+            /* 12-12d: 池满诊断防递归 —— 诊断自身 q_fmt_i 也走池 → 池满时
+             * 无限递归+压栈 → 栈溢出 #PF 整机冻结 (用户实报"多按几次输入框
+             * 死机", 串口实锤嵌套"池满诊断: top=池满诊断: ..."自爆)。
+             * 改 q_out_num (栈buf, 零池分配) + 重入门闩。 */
+            static int in_oom = 0;
+            if (!in_oom) {
+                in_oom = 1;
+                q_sout("[qithon] 池满诊断: top=");
+                q_out_num((i64)g_strs_top);
+                q_sout(" free_n="); q_out_num((i64)g_free_n);
+                q_sout(" gc=");     q_out_num((i64)g_str_gc_runs);
+                q_sout(" req=");    q_out_num((i64)len);
+                q_sout("\n");
+            }
             q_fail("运行错误", "字符串内存池已满 (GC 后仍不足)", 0);
         }
     }
@@ -2941,18 +2957,18 @@ static int exec_stmt(u32 s) {
         (void)win_id_of(N);
         {
             /* 12-12 键盘延迟观测: 每 200 轮打心跳 + 键盘累计 (破案后撤)。
-             * q_fmt_i 走 0-99 小整数缓存, 200 的倍数会入池 —— 每秒至多几条,
-             * 可接受 (锁屏诊同款逻辑, GC 自愈)。 */
+             * 12-12d: q_fmt_i(hb_rounds) 大数字每条向池灌 2 块 → 59 万轮时
+             * 池爆 → 死机 (自观测炸了观测对象)。改 q_out_num 零池分配。 */
             static long hb_rounds = 0;
             for (;;) {
                 long ev = q_gui_poll();
                 if (ev == -1) return 0;
                 if (++hb_rounds % 200 == 0) {
-                    q_sout("[hb] 轮次 ");
-                    { char *s = q_fmt_i(hb_rounds); q_sout(s); }
-                    q_sout(" 键 ");
-                    { char *s = q_fmt_i(hb_key_seen); q_sout(s); }
-                    q_sout("\n");
+                    q_out("[hb] r ", 8);
+                    q_out_num(hb_rounds);
+                    q_out(" k ", 3);
+                    q_out_num(hb_key_seen);
+                    q_out("\n", 1);
                 }
             if (ev == -4) {   /* 阶段 8.5: 主窗口被 ✕ 关闭 -> 退出
                 10-31 观测: 曾发生登录进程进 NWSHOW 首轮即静默退出
